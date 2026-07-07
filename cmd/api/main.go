@@ -138,9 +138,10 @@ func main() {
 	// We pass the auth middleware so the product handler can protect its admin routes.
 	feature_product.RegisterRoutes(r, productUseCase, middleware.AuthRequired())
 
-	// --- FEATURE CART (Redis) ---
+	// Cart UseCase now requires the Product UseCase to validate stock on Add/Update
 	cartRepo := feature_cart.NewRepository(rdb)
-	cartUseCase := feature_cart.NewUseCase(cartRepo)
+	cartUseCase := feature_cart.NewUseCase(cartRepo, productUseCase)
+
 	// Cart requires the Auth Middleware to extract the JWT userID for all endpoints.
 	feature_cart.RegisterRoutes(r, cartUseCase, middleware.AuthRequired())
 
