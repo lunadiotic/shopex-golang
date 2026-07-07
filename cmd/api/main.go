@@ -28,6 +28,7 @@ import (
 	"gorm.io/gorm"
 
 	// Import our newly created feature and middleware!
+	"shopex/internal/feature_product"
 	"shopex/internal/feature_user"
 	"shopex/internal/middleware"
 )
@@ -56,9 +57,12 @@ func main() {
 	}
 	fmt.Println("✅ Successfully connected to PostgreSQL database.")
 
-	// AutoMigrate will automatically create the 'users' table based on our User struct.
-	// It adds missing columns but DOES NOT delete existing ones (safe).
-	if err := db.AutoMigrate(&feature_user.User{}); err != nil {
+	// AutoMigrate will automatically create the tables based on our structs.
+	if err := db.AutoMigrate(
+		&feature_user.User{},
+		&feature_product.Category{},
+		&feature_product.Product{},
+	); err != nil {
 		log.Fatalf("Failed to auto-migrate database schema: %v", err)
 	}
 	fmt.Println("✅ Database schema migrated successfully.")
@@ -123,6 +127,12 @@ func main() {
 	
 	// 3. Register the HTTP Handlers, passing in the UseCase
 	feature_user.RegisterRoutes(r, userUseCase)
+
+	// --- FEATURE PRODUCT (Catalog) ---
+	productRepo := feature_product.NewRepository(db)
+	productUseCase := feature_product.NewUseCase(productRepo)
+	// We pass the auth middleware so the product handler can protect its admin routes.
+	feature_product.RegisterRoutes(r, productUseCase, middleware.AuthRequired())
 
 	// Demonstration of Auth Middleware usage:
 	// Any route wrapped in `middleware.AuthRequired()` forces the client to have a valid JWT cookie.
