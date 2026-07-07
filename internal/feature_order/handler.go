@@ -31,8 +31,15 @@ func getAuthUserID(c *gin.Context) (uint, bool) {
 	if !exists {
 		return 0, false
 	}
-	userID, ok := val.(uint)
-	return userID, ok
+	switch v := val.(type) {
+	case float64:
+		// JWT MapClaims unmarshals JSON numbers to float64 by default
+		return uint(v), true
+	case uint:
+		return v, true
+	default:
+		return 0, false
+	}
 }
 
 // Checkout orchestrates the cart to order process.

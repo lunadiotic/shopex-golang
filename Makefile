@@ -8,6 +8,7 @@ help:
 	@echo "  make lint   - Run golangci-lint on the codebase"
 	@echo "  make up     - Start all Docker Compose infrastructure"
 	@echo "  make down   - Stop and remove Docker Compose infrastructure"
+	@echo "  make seed   - Seed the database with dummy data"
 
 # The 'up' command starts the PostgreSQL, Redis, and RabbitMQ containers in detached mode (-d).
 .PHONY: up
@@ -45,3 +46,9 @@ lint:
 run:
 	# Execute the main Go program located in our specific cmd directory.
 	go run cmd/api/main.go
+
+# The 'seed' command runs the database seeder to populate the database with dummy data.
+.PHONY: seed
+seed:
+	# Execute the main Go program located in our specific cmd directory.
+	go run cmd/seeder/main.go
