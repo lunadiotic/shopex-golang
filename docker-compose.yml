@@ -22,6 +22,7 @@ services:
       DATABASE_URL: "host=enterprise_db user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
       # MOCK JWT SECRET added here as requested for local development!
       JWT_SECRET: "mock_secret_for_local_dev_only_123"
+      ORDER_CANCEL_TIMEOUT_MINUTES: "15"
     depends_on:
       - enterprise_db
       - enterprise_cache

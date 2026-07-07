@@ -90,3 +90,29 @@ func (r *pgRepository) DecrementStock(ctx context.Context, id uint, quantity int
 
 	return nil
 }
+
+// IncrementStock is similar to DecrementStock, but it adds to the stock. It's used to rollback cancellations.
+func (r *pgRepository) IncrementStock(ctx context.Context, id uint, quantity int) error {
+	var product Product
+	if err := r.db.WithContext(ctx).First(&product, id).Error; err != nil {
+		return err 
+	}
+
+	result := r.db.WithContext(ctx).
+		Model(&Product{}).
+		Where("id = ? AND version = ?", id, product.Version).
+		Updates(map[string]interface{}{
+			"stock":   gorm.Expr("stock + ?", quantity),
+			"version": gorm.Expr("version + 1"),
+		})
+
+	if result.Error != nil {
+		return result.Error
+	}
+
+	if result.RowsAffected == 0 {
+		return ErrOCCConflict
+	}
+
+	return nil
+}

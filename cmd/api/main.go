@@ -29,6 +29,7 @@ import (
 
 	// Import our newly created feature and middleware!
 	"shopex/internal/feature_cart"
+	"shopex/internal/feature_order"
 	"shopex/internal/feature_product"
 	"shopex/internal/feature_user"
 	"shopex/internal/middleware"
@@ -63,6 +64,8 @@ func main() {
 		&feature_user.User{},
 		&feature_product.Category{},
 		&feature_product.Product{},
+		&feature_order.Order{},
+		&feature_order.OrderItem{},
 	); err != nil {
 		log.Fatalf("Failed to auto-migrate database schema: %v", err)
 	}
@@ -140,6 +143,28 @@ func main() {
 	cartUseCase := feature_cart.NewUseCase(cartRepo)
 	// Cart requires the Auth Middleware to extract the JWT userID for all endpoints.
 	feature_cart.RegisterRoutes(r, cartUseCase, middleware.AuthRequired())
+
+	// --- FEATURE ORDER (Checkout & RabbitMQ) ---
+	// 1. Initialize RabbitMQ Broker
+	messageBroker, err := feature_order.NewMessageBroker(conn)
+	if err != nil {
+		log.Fatalf("Failed to initialize RabbitMQ MessageBroker: %v", err)
+	}
+	
+	// 2. Initialize Order UseCase (injecting dependencies)
+	orderRepo := feature_order.NewRepository(db)
+	orderUseCase := feature_order.NewUseCase(orderRepo, messageBroker, cartUseCase, productUseCase)
+	
+	// 3. Start the Background Worker for Auto-Cancellation
+	orderWorker := feature_order.NewWorker(conn, orderUseCase)
+	go func() {
+		if err := orderWorker.Start(context.Background()); err != nil {
+			log.Printf("⚠️ RabbitMQ Worker failed: %v", err)
+		}
+	}()
+
+	// 4. Register HTTP Routes
+	feature_order.RegisterRoutes(r, orderUseCase, middleware.AuthRequired())
 
 	// Demonstration of Auth Middleware usage:
 	// Any route wrapped in `middleware.AuthRequired()` forces the client to have a valid JWT cookie.

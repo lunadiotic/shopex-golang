@@ -46,6 +46,11 @@ func (m *MockRepository) DecrementStock(ctx context.Context, id uint, quantity i
 	return args.Error(0)
 }
 
+func (m *MockRepository) IncrementStock(ctx context.Context, id uint, quantity int) error {
+	args := m.Called(ctx, id, quantity)
+	return args.Error(0)
+}
+
 func TestUseCase_DecrementStock(t *testing.T) {
 	mockRepo := new(MockRepository)
 	uc := feature_product.NewUseCase(mockRepo)

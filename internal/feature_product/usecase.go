@@ -68,6 +68,11 @@ func (uc *productUseCase) ListProducts(ctx context.Context) ([]Product, error) {
 	return uc.repo.ListProducts(ctx)
 }
 
+// GetProduct retrieves a single product.
+func (uc *productUseCase) GetProduct(ctx context.Context, id uint) (*Product, error) {
+	return uc.repo.GetProduct(ctx, id)
+}
+
 // DecrementStock safely reduces stock, propagating OCC errors back to the caller (e.g. Cart/Checkout).
 func (uc *productUseCase) DecrementStock(ctx context.Context, id uint, quantity int) error {
 	if quantity <= 0 {
@@ -83,4 +88,15 @@ func (uc *productUseCase) DecrementStock(ctx context.Context, id uint, quantity 
 	}
 
 	return nil
+}
+
+// IncrementStock handles returning stock during an order cancellation.
+func (uc *productUseCase) IncrementStock(ctx context.Context, id uint, quantity int) error {
+	if quantity <= 0 {
+		return errors.New("increment quantity must be strictly positive")
+	}
+
+	// We pass execution down to the repository. If OCC conflict occurs, it will bubble up.
+	// Since order cancellation happens in the background, we typically want to retry on OCC conflict.
+	return uc.repo.IncrementStock(ctx, id, quantity)
 }

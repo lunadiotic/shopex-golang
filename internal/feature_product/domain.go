@@ -63,6 +63,9 @@ type Repository interface {
 	// DecrementStock safely reduces the stock using OCC. 
 	// Returns an error if the stock is insufficient or if an OCC conflict (data race) occurs.
 	DecrementStock(ctx context.Context, id uint, quantity int) error
+
+	// IncrementStock safely adds stock back (used during order cancellation).
+	IncrementStock(ctx context.Context, id uint, quantity int) error
 }
 
 // UseCase defines the business logic operations.
@@ -70,7 +73,11 @@ type UseCase interface {
 	CreateCategory(ctx context.Context, name, description string) (*Category, error)
 	CreateProduct(ctx context.Context, name, description string, price float64, stock int, categoryID uint) (*Product, error)
 	ListProducts(ctx context.Context) ([]Product, error)
+	GetProduct(ctx context.Context, id uint) (*Product, error)
 	
 	// DecrementStock is the critical business function for inventory management.
 	DecrementStock(ctx context.Context, id uint, quantity int) error
+
+	// IncrementStock returns stock to the inventory.
+	IncrementStock(ctx context.Context, id uint, quantity int) error
 }
