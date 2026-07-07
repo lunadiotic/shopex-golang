@@ -23,6 +23,8 @@ services:
       # MOCK JWT SECRET added here as requested for local development!
       JWT_SECRET: "mock_secret_for_local_dev_only_123"
       ORDER_CANCEL_TIMEOUT_MINUTES: "15"
+      MIDTRANS_SERVER_KEY: "SB-Mid-server-589pTMBc5JcsLT9DOIZPvjBk"
+      MIDTRANS_CLIENT_KEY: "SB-Mid-client-mvo92Odx54LW7UNH"
     depends_on:
       - enterprise_db
       - enterprise_cache

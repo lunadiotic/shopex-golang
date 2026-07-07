@@ -37,6 +37,8 @@ type Repository interface {
 	Create(ctx context.Context, user *User) error
 	// FindByEmail retrieves a User by their unique email address.
 	FindByEmail(ctx context.Context, email string) (*User, error)
+	// FindByID retrieves a User by their primary key.
+	FindByID(ctx context.Context, id uint) (*User, error)
 }
 
 // UseCase defines the business logic operations for the User feature.
@@ -46,4 +48,6 @@ type UseCase interface {
 	Register(ctx context.Context, email, password string) (*User, error)
 	// Login verifies credentials and returns a signed JWT token string.
 	Login(ctx context.Context, email, password string) (string, error)
+	// GetUserByID fetches a user by their ID.
+	GetUserByID(ctx context.Context, id uint) (*User, error)
 }

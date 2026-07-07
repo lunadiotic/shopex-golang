@@ -39,3 +39,12 @@ func (r *pgRepository) FindByEmail(ctx context.Context, email string) (*User, er
 	}
 	return &user, nil
 }
+
+func (r *pgRepository) FindByID(ctx context.Context, id uint) (*User, error) {
+	var user User
+	err := r.db.WithContext(ctx).First(&user, id).Error
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}

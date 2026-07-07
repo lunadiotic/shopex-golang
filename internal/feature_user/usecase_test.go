@@ -32,6 +32,14 @@ func (m *MockRepository) FindByEmail(ctx context.Context, email string) (*featur
 	return nil, args.Error(1)
 }
 
+func (m *MockRepository) FindByID(ctx context.Context, id uint) (*feature_user.User, error) {
+	args := m.Called(ctx, id)
+	if args.Get(0) != nil {
+		return args.Get(0).(*feature_user.User), args.Error(1)
+	}
+	return nil, args.Error(1)
+}
+
 // TestUseCase_Register tests the Registration business logic.
 func TestUseCase_Register(t *testing.T) {
 	mockRepo := new(MockRepository)

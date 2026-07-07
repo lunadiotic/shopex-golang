@@ -84,3 +84,7 @@ func (uc *userUseCase) Login(ctx context.Context, email, password string) (strin
 	// Return the raw token string so the HTTP handler can inject it into a Cookie.
 	return tokenString, nil
 }
+
+func (uc *userUseCase) GetUserByID(ctx context.Context, id uint) (*User, error) {
+	return uc.repo.FindByID(ctx, id)
+}

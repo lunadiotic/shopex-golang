@@ -246,6 +246,56 @@
 					}
 				}
 			]
+		},
+		{
+			"name": "Payments",
+			"item": [
+				{
+					"name": "Generate Payment Link (Charge)",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/payments/charge/1",
+							"host": [
+								"{{base_url}}"
+							],
+							"path": [
+								"payments",
+								"charge",
+								"1"
+							]
+						}
+					}
+				},
+				{
+					"name": "Midtrans Webhook (Simulate Payment)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"order_id\": \"ORDER-1\",\n    \"status_code\": \"200\",\n    \"gross_amount\": \"45000000.00\",\n    \"signature_key\": \"mock_valid_signature_for_testing\",\n    \"transaction_status\": \"settlement\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/payments/webhook/midtrans",
+							"host": [
+								"{{base_url}}"
+							],
+							"path": [
+								"payments",
+								"webhook",
+								"midtrans"
+							]
+						}
+					}
+				}
+			]
 		}
 	],
 	"event": [

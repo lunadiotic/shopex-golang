@@ -16,9 +16,8 @@ import (
 	// 'time' allows us to pause execution for retries.
 	"time"
 
-	// 'github.com/gin-gonic/gin' is our primary HTTP web framework for building REST APIs.
 	"github.com/gin-gonic/gin"
-	// 'github.com/rabbitmq/amqp091-go' is the official RabbitMQ client for Go.
+	"github.com/midtrans/midtrans-go"
 	amqp "github.com/rabbitmq/amqp091-go"
 	// 'github.com/redis/go-redis/v9' is a type-safe Redis client for Go.
 	"github.com/redis/go-redis/v9"
@@ -30,6 +29,7 @@ import (
 	// Import our newly created feature and middleware!
 	"shopex/internal/feature_cart"
 	"shopex/internal/feature_order"
+	"shopex/internal/feature_payment"
 	"shopex/internal/feature_product"
 	"shopex/internal/feature_user"
 	"shopex/internal/middleware"
@@ -155,17 +155,22 @@ func main() {
 	// 2. Initialize Order UseCase (injecting dependencies)
 	orderRepo := feature_order.NewRepository(db)
 	orderUseCase := feature_order.NewUseCase(orderRepo, messageBroker, cartUseCase, productUseCase)
-	
-	// 3. Start the Background Worker for Auto-Cancellation
+	feature_order.RegisterRoutes(r, orderUseCase, middleware.AuthRequired())
+
+	// --- FEATURE PAYMENT ---
+	// In production, Midtrans server key should be set in .env
+	midtransServerKey := os.Getenv("MIDTRANS_SERVER_KEY")
+	paymentGateway := feature_payment.NewMidtransGateway(midtransServerKey, midtrans.Sandbox)
+	paymentUseCase := feature_payment.NewUseCase(paymentGateway, orderUseCase, userUseCase)
+	feature_payment.RegisterRoutes(r, paymentUseCase, middleware.AuthRequired())
+
+	// --- BACKGROUND WORKERS ---
 	orderWorker := feature_order.NewWorker(conn, orderUseCase)
 	go func() {
 		if err := orderWorker.Start(context.Background()); err != nil {
 			log.Printf("⚠️ RabbitMQ Worker failed: %v", err)
 		}
 	}()
-
-	// 4. Register HTTP Routes
-	feature_order.RegisterRoutes(r, orderUseCase, middleware.AuthRequired())
 
 	// Demonstration of Auth Middleware usage:
 	// Any route wrapped in `middleware.AuthRequired()` forces the client to have a valid JWT cookie.

@@ -67,6 +67,13 @@ type UseCase interface {
 	Checkout(ctx context.Context, userID uint) (*Order, error)
 	// CancelOrderIfUnpaid is called by the RabbitMQ background worker when the TTL expires.
 	CancelOrderIfUnpaid(ctx context.Context, orderID uint) error
+	
+	// MarkOrderPaid is called by the Payment Webhook when a transaction is settled.
+	MarkOrderPaid(ctx context.Context, orderID uint) error
+	
+	// GetOrder fetches a specific order by ID.
+	GetOrder(ctx context.Context, orderID uint) (*Order, error)
+	
 	// GetUserOrders fetches order history.
 	GetUserOrders(ctx context.Context, userID uint) ([]Order, error)
 }

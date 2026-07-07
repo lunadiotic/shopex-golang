@@ -142,6 +142,28 @@ func (uc *orderUseCase) CancelOrderIfUnpaid(ctx context.Context, orderID uint) e
 	return err
 }
 
+// MarkOrderPaid updates the order status to PAID. It is idempotent.
+func (uc *orderUseCase) MarkOrderPaid(ctx context.Context, orderID uint) error {
+	order, err := uc.repo.GetOrder(ctx, orderID)
+	if err != nil {
+		return err
+	}
+
+	// If already paid, do nothing
+	if order.Status == StatusPaid {
+		log.Printf("Order %d is already PAID, ignoring webhook update.", orderID)
+		return nil
+	}
+
+	log.Printf("✅ Marking Order %d as PAID!", orderID)
+	return uc.repo.UpdateOrderStatus(ctx, orderID, StatusPaid)
+}
+
+// GetOrder fetches a single order.
+func (uc *orderUseCase) GetOrder(ctx context.Context, orderID uint) (*Order, error) {
+	return uc.repo.GetOrder(ctx, orderID)
+}
+
 func (uc *orderUseCase) GetUserOrders(ctx context.Context, userID uint) ([]Order, error) {
 	return uc.repo.ListUserOrders(ctx, userID)
 }
