@@ -1,0 +1,27 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+
+# Test output
+*.test
+*.out
+coverage.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# Environment variables
+.env
+
+# OS specific
+.DS_Store
+.idea/
+.vscode/
+
+# Docker volumes (if any local directories are used for volume mapping)
+data/

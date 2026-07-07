@@ -8,7 +8,11 @@ services:
     # Mount the current directory into the container so we can run the code live.
     volumes:
       - .:/app
+      # Cache Go modules so it doesn't re-download them every time the container restarts
+      - go_cache:/go
     working_dir: /app
+    # Add restart on-failure so the container restarts if the DB isn't ready yet.
+    restart: on-failure
     # Start the Go server on boot.
     command: go run cmd/api/main.go
     ports:
@@ -68,3 +72,5 @@ services:
 volumes:
   # 'postgres_data' is a local volume managed by Docker to store PostgreSQL's raw table files safely.
   postgres_data:
+  # 'go_cache' speeds up container startup by persisting downloaded Go modules
+  go_cache:

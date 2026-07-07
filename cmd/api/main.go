@@ -13,6 +13,8 @@ import (
 	"net/http"
 	// 'os' allows us to read environment variables (e.g., DB connection strings).
 	"os"
+	// 'time' allows us to pause execution for retries.
+	"time"
 
 	// 'github.com/gin-gonic/gin' is our primary HTTP web framework for building REST APIs.
 	"github.com/gin-gonic/gin"
@@ -37,9 +39,20 @@ func main() {
 	if dsn == "" {
 		dsn = "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
 	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	
+	var db *gorm.DB
+	var err error
+	// Retry loop: The database container takes a few seconds to boot up. We will retry 5 times.
+	for i := 0; i < 5; i++ {
+		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		if err == nil {
+			break
+		}
+		fmt.Printf("⚠️ Database not ready yet, retrying in 3 seconds... (%d/5)\n", i+1)
+		time.Sleep(3 * time.Second)
+	}
 	if err != nil {
-		log.Fatalf("Failed to connect to the PostgreSQL database: %v", err)
+		log.Fatalf("Failed to connect to the PostgreSQL database after retries: %v", err)
 	}
 	fmt.Println("✅ Successfully connected to PostgreSQL database.")
 
@@ -51,8 +64,14 @@ func main() {
 	fmt.Println("✅ Database schema migrated successfully.")
 
 	// Step 2: Initialize Cache Connection (Redis)
+	// We check environment variable to see if we are in docker
+	redisAddr := "localhost:6379"
+	if os.Getenv("DATABASE_URL") != "" {
+		// If DATABASE_URL is set, we are likely inside docker-compose
+		redisAddr = "enterprise_cache:6379"
+	}
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     "localhost:6379",
+		Addr:     redisAddr,
 		Password: "shopex_redis_secret",
 		DB:       0,
 	})
@@ -62,9 +81,24 @@ func main() {
 	fmt.Println("✅ Successfully connected to Redis cache.")
 
 	// Step 3: Initialize Message Broker Connection (RabbitMQ)
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	var conn *amqp.Connection
+	// Retry loop: RabbitMQ also takes a few seconds to start up.
+	for i := 0; i < 5; i++ {
+		conn, err = amqp.Dial("amqp://guest:guest@localhost:5672/")
+		if err == nil {
+			break
+		}
+		// In docker-compose, 'localhost' might fail for RabbitMQ since the service name is 'enterprise_broker'.
+		// We fallback to the docker-compose service name if localhost fails.
+		conn, err = amqp.Dial("amqp://guest:guest@enterprise_broker:5672/")
+		if err == nil {
+			break
+		}
+		fmt.Printf("⚠️ RabbitMQ not ready yet, retrying in 3 seconds... (%d/5)\n", i+1)
+		time.Sleep(3 * time.Second)
+	}
 	if err != nil {
-		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
+		log.Fatalf("Failed to connect to RabbitMQ after retries: %v", err)
 	}
 	defer conn.Close()
 	fmt.Println("✅ Successfully connected to RabbitMQ broker.")

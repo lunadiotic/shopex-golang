@@ -4,6 +4,7 @@ help:
 	@echo "Available commands:"
 	@echo "  make run    - Run the application locally"
 	@echo "  make test   - Run unit tests with coverage"
+	@echo "  make cover  - Run tests and open HTML coverage visualization"
 	@echo "  make lint   - Run golangci-lint on the codebase"
 	@echo "  make up     - Start all Docker Compose infrastructure"
 	@echo "  make down   - Stop and remove Docker Compose infrastructure"
@@ -26,6 +27,12 @@ test:
 	# '-cover' measures test coverage to ensure we meet the 85.0% threshold.
 	# './...' tells Go to look through all subdirectories.
 	go test -v -cover ./...
+
+# The 'cover' command generates a coverage profile and opens it in your default web browser.
+.PHONY: cover
+cover:
+	go test -coverprofile=coverage.out ./...
+	go tool cover -html=coverage.out
 
 # The 'lint' command checks for code quality, formatting, and potential bugs.
 .PHONY: lint
