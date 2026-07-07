@@ -1,0 +1,48 @@
+# This file defines the infrastructure for our E-Commerce Core System using Docker Compose.
+# It allows us to easily start up all the databases and services we need locally.
+services:
+  # The 'enterprise_db' service acts as our primary relational database.
+  enterprise_db:
+    # We are using PostgreSQL version 15 on Alpine Linux for a lightweight, secure container.
+    image: postgres:15-alpine
+    # Map the container's standard PostgreSQL port (5432) to our host machine's port (5432).
+    ports:
+      - "5432:5432"
+    # Environment variables configure the database upon its initial startup.
+    environment:
+      # Define the default username for our PostgreSQL instance.
+      POSTGRES_USER: shopex_user
+      # Define the password for the default user (keep it simple for local dev, secure in prod).
+      POSTGRES_PASSWORD: shopex_password
+      # Define the name of the initial database to be created.
+      POSTGRES_DB: shopex_db
+    # Volumes persist data so it survives when the container is stopped or restarted.
+    volumes:
+      # We mount a named volume 'postgres_data' to the standard PostgreSQL data directory in the container.
+      - postgres_data:/var/lib/postgresql/data
+
+  # The 'enterprise_cache' service handles fast, in-memory data storage (like carts or sessions).
+  enterprise_cache:
+    # We are using Redis version 7 on Alpine Linux.
+    image: redis:7-alpine
+    # Map the standard Redis port (6379) to the host.
+    ports:
+      - "6379:6379"
+    # Overwrite the default launch command to enable persistence and set a password.
+    command: --appendonly yes --requirepass shopex_redis_secret
+
+  # The 'enterprise_broker' service handles message queuing (for delayed tasks, traffic shaping).
+  enterprise_broker:
+    # We use RabbitMQ version 3 with the Management UI plugin included, based on Alpine.
+    image: rabbitmq:3-management-alpine
+    # Map ports for both the AMQP protocol and the web management interface.
+    ports:
+      # Port 5672 is the standard AMQP port used by our application to send/receive messages.
+      - "5672:5672"
+      # Port 15672 exposes the RabbitMQ Management web UI so we can monitor queues visually.
+      - "15672:15672"
+
+# Define the named volumes referenced in our services above.
+volumes:
+  # 'postgres_data' is a local volume managed by Docker to store PostgreSQL's raw table files safely.
+  postgres_data:
