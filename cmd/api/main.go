@@ -28,6 +28,7 @@ import (
 	"gorm.io/gorm"
 
 	// Import our newly created feature and middleware!
+	"shopex/internal/feature_cart"
 	"shopex/internal/feature_product"
 	"shopex/internal/feature_user"
 	"shopex/internal/middleware"
@@ -133,6 +134,12 @@ func main() {
 	productUseCase := feature_product.NewUseCase(productRepo)
 	// We pass the auth middleware so the product handler can protect its admin routes.
 	feature_product.RegisterRoutes(r, productUseCase, middleware.AuthRequired())
+
+	// --- FEATURE CART (Redis) ---
+	cartRepo := feature_cart.NewRepository(rdb)
+	cartUseCase := feature_cart.NewUseCase(cartRepo)
+	// Cart requires the Auth Middleware to extract the JWT userID for all endpoints.
+	feature_cart.RegisterRoutes(r, cartUseCase, middleware.AuthRequired())
 
 	// Demonstration of Auth Middleware usage:
 	// Any route wrapped in `middleware.AuthRequired()` forces the client to have a valid JWT cookie.
