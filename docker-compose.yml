@@ -4,7 +4,7 @@ services:
   # The API Service that runs our Golang backend.
   # Adding this as requested so we can inject the mock JWT_SECRET directly.
   api:
-    image: golang:1.22-alpine
+    image: golang:1.26-alpine
     # Mount the current directory into the container so we can run the code live.
     volumes:
       - .:/app
