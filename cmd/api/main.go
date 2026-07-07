@@ -24,79 +24,87 @@ import (
 	"gorm.io/driver/postgres"
 	// 'gorm.io/gorm' is the core Object Relational Mapper (ORM) library we use for database access.
 	"gorm.io/gorm"
+
+	// Import our newly created feature and middleware!
+	"shopex/internal/feature_user"
+	"shopex/internal/middleware"
 )
 
 // The 'main' function is the entry point of our Go application.
 func main() {
 	// Step 1: Initialize Database Connection (PostgreSQL via GORM)
-	// We read the DSN (Data Source Name) from an environment variable, or use a local fallback for development.
 	dsn := os.Getenv("DATABASE_URL")
-	// If the environment variable is empty, provide a default local DSN connecting to our Docker container.
 	if dsn == "" {
-		// This string format is specific to Postgres, defining user, password, host, port, and dbname.
 		dsn = "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
 	}
-	// gorm.Open attempts to connect to the database using the specific Postgres driver.
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	// If the connection fails, log the fatal error and exit the program immediately.
 	if err != nil {
 		log.Fatalf("Failed to connect to the PostgreSQL database: %v", err)
 	}
-	// Print a success message so we know the database is ready.
 	fmt.Println("✅ Successfully connected to PostgreSQL database.")
-	// (Note: To prevent 'declared and not used' compiler errors in this template, we suppress the unused variable)
-	_ = db
+
+	// AutoMigrate will automatically create the 'users' table based on our User struct.
+	// It adds missing columns but DOES NOT delete existing ones (safe).
+	if err := db.AutoMigrate(&feature_user.User{}); err != nil {
+		log.Fatalf("Failed to auto-migrate database schema: %v", err)
+	}
+	fmt.Println("✅ Database schema migrated successfully.")
 
 	// Step 2: Initialize Cache Connection (Redis)
-	// Create a new Redis client specifying the address of our local Redis Docker container.
 	rdb := redis.NewClient(&redis.Options{
-		// The address connects to localhost on standard Redis port 6379.
-		Addr: "localhost:6379",
-		// Provide the password we configured in docker-compose.yml.
+		Addr:     "localhost:6379",
 		Password: "shopex_redis_secret",
-		// Define which Redis logical database to use (0 is default).
-		DB: 0,
+		DB:       0,
 	})
-	// Ping the Redis server to verify the connection is actually working.
-	// context.Background() creates an empty context that never cancels.
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		// Log fatal error and crash if Redis is unreachable.
 		log.Fatalf("Failed to connect to Redis cache: %v", err)
 	}
-	// Print a success message.
 	fmt.Println("✅ Successfully connected to Redis cache.")
 
 	// Step 3: Initialize Message Broker Connection (RabbitMQ)
-	// amqp.Dial establishes a TCP connection to the RabbitMQ server.
-	// The URL format is amqp://username:password@host:port/
 	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
-	// If the connection fails, log fatal and exit.
 	if err != nil {
 		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
 	}
-	// The 'defer' keyword ensures that the RabbitMQ connection is closed right before the main function exits.
 	defer conn.Close()
-	// Print a success message.
 	fmt.Println("✅ Successfully connected to RabbitMQ broker.")
 
 	// Step 4: Initialize HTTP Server (Gin Gonic)
-	// gin.Default() creates a new Gin engine with default middleware attached (Logger and Recovery).
 	r := gin.Default()
 
-	// Define a simple GET route at the root path ("/health") to act as a health check endpoint.
-	// The anonymous function (handler) is executed whenever a client makes a GET request to "/health".
+	// Basic health check
 	r.GET("/health", func(c *gin.Context) {
-		// Respond with HTTP 200 OK and a JSON object indicating the system is healthy.
+		c.JSON(http.StatusOK, gin.H{"status": "Enterprise E-Commerce Core System is Online"})
+	})
+
+	// ========================================================================
+	// DEPENDENCY INJECTION & ROUTING
+	// ========================================================================
+	
+	// 1. Instantiate the Repository (Data Layer)
+	userRepo := feature_user.NewRepository(db)
+	
+	// 2. Instantiate the UseCase (Business Logic Layer)
+	userUseCase := feature_user.NewUseCase(userRepo)
+	
+	// 3. Register the HTTP Handlers, passing in the UseCase
+	feature_user.RegisterRoutes(r, userUseCase)
+
+	// Demonstration of Auth Middleware usage:
+	// Any route wrapped in `middleware.AuthRequired()` forces the client to have a valid JWT cookie.
+	r.GET("/protected", middleware.AuthRequired(), func(c *gin.Context) {
+		// Because the middleware parsed the token, we can extract the user ID safely.
+		userID, _ := c.Get("userID")
+		role, _ := c.Get("role")
 		c.JSON(http.StatusOK, gin.H{
-			// Return a simple status message.
-			"status": "Enterprise E-Commerce Core System is Online",
+			"message": "Welcome to the secret area!",
+			"userID":  userID,
+			"role":    role,
 		})
 	})
 
-	// Print a log message indicating the server is about to start.
+	// Start the server
 	fmt.Println("🚀 Starting API Server on port 8080...")
-	// Start the Gin server on port 8080. This blocks the main thread and listens for incoming requests indefinitely.
-	// If it fails to start (e.g., port already in use), log the fatal error.
 	if err := r.Run(":8080"); err != nil {
 		log.Fatalf("Failed to start HTTP server: %v", err)
 	}

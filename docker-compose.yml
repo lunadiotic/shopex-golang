@@ -1,6 +1,28 @@
 # This file defines the infrastructure for our E-Commerce Core System using Docker Compose.
 # It allows us to easily start up all the databases and services we need locally.
 services:
+  # The API Service that runs our Golang backend.
+  # Adding this as requested so we can inject the mock JWT_SECRET directly.
+  api:
+    image: golang:1.22-alpine
+    # Mount the current directory into the container so we can run the code live.
+    volumes:
+      - .:/app
+    working_dir: /app
+    # Start the Go server on boot.
+    command: go run cmd/api/main.go
+    ports:
+      - "8080:8080"
+    environment:
+      # Use the identical database URL that our standalone main.go falls back to.
+      DATABASE_URL: "host=enterprise_db user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
+      # MOCK JWT SECRET added here as requested for local development!
+      JWT_SECRET: "mock_secret_for_local_dev_only_123"
+    depends_on:
+      - enterprise_db
+      - enterprise_cache
+      - enterprise_broker
+
   # The 'enterprise_db' service acts as our primary relational database.
   enterprise_db:
     # We are using PostgreSQL version 15 on Alpine Linux for a lightweight, secure container.
