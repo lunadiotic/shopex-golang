@@ -45,7 +45,7 @@ services:
     ports:
       - "6379:6379"
     # Overwrite the default launch command to enable persistence and set a password.
-    command: --appendonly yes --requirepass shopex_redis_secret
+    command: --appendonly yes --requirepass ${REDIS_PASSWORD}
 
   # The 'enterprise_broker' service handles message queuing (for delayed tasks, traffic shaping).
   enterprise_broker:

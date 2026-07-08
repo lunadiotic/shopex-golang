@@ -77,15 +77,15 @@ func main() {
 	fmt.Println("✅ Database schema migrated successfully.")
 
 	// Step 2: Initialize Cache Connection (Redis)
-	// We check environment variable to see if we are in docker
-	redisAddr := "localhost:6379"
-	if os.Getenv("DATABASE_URL") != "" {
-		// If DATABASE_URL is set, we are likely inside docker-compose
-		redisAddr = "enterprise_cache:6379"
+	redisAddr := os.Getenv("REDIS_URL")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
 	}
+	redisPassword := os.Getenv("REDIS_PASSWORD")
+	
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     redisAddr,
-		Password: "shopex_redis_secret",
+		Password: redisPassword,
 		DB:       0,
 	})
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
@@ -94,16 +94,15 @@ func main() {
 	fmt.Println("✅ Successfully connected to Redis cache.")
 
 	// Step 3: Initialize Message Broker Connection (RabbitMQ)
+	rabbitUrl := os.Getenv("RABBITMQ_URL")
+	if rabbitUrl == "" {
+		rabbitUrl = "amqp://guest:guest@localhost:5672/"
+	}
+
 	var conn *amqp.Connection
 	// Retry loop: RabbitMQ also takes a few seconds to start up.
 	for i := 0; i < 5; i++ {
-		conn, err = amqp.Dial("amqp://guest:guest@localhost:5672/")
-		if err == nil {
-			break
-		}
-		// In docker-compose, 'localhost' might fail for RabbitMQ since the service name is 'enterprise_broker'.
-		// We fallback to the docker-compose service name if localhost fails.
-		conn, err = amqp.Dial("amqp://guest:guest@enterprise_broker:5672/")
+		conn, err = amqp.Dial(rabbitUrl)
 		if err == nil {
 			break
 		}
