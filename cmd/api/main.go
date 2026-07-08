@@ -114,6 +114,16 @@ func main() {
 	// Step 4: Initialize HTTP Server (Gin Gonic)
 	r := gin.Default()
 
+	// Global Middleware: Inject Container Hostname (Server ID) into every response
+	r.Use(func(c *gin.Context) {
+		hostname, err := os.Hostname()
+		if err != nil {
+			hostname = "unknown-server"
+		}
+		c.Writer.Header().Set("X-Server-ID", hostname)
+		c.Next()
+	})
+
 	// Basic health check
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "Enterprise E-Commerce Core System is Online"})

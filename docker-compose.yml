@@ -15,8 +15,6 @@ services:
     restart: on-failure
     # Start the Go server on boot.
     command: go run cmd/api/main.go
-    ports:
-      - "8080:8080"
     environment:
       # Use the identical database URL that our standalone main.go falls back to.
       DATABASE_URL: "host=enterprise_db user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
@@ -64,12 +62,29 @@ services:
   enterprise_broker:
     # We use RabbitMQ version 3 with the Management UI plugin included, based on Alpine.
     image: rabbitmq:3-management-alpine
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 10s
+      retries: 3
     # Map ports for both the AMQP protocol and the web management interface.
     ports:
       # Port 5672 is the standard AMQP port used by our application to send/receive messages.
       - "5672:5672"
       # Port 15672 exposes the RabbitMQ Management web UI so we can monitor queues visually.
       - "15672:15672"
+
+  # The Load Balancer (Traffic Cop)
+  loadbalancer:
+    image: nginx:alpine
+    ports:
+      # Expose port 8080 on the host machine, and map it to NGINX's port 80 inside the container.
+      - "8080:80"
+    volumes:
+      # Mount our custom NGINX config file into the container
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - api
 
 # Define the named volumes referenced in our services above.
 volumes:
