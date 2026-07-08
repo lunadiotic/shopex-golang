@@ -15,14 +15,8 @@ services:
     restart: on-failure
     # Start the Go server on boot.
     command: go run cmd/api/main.go
-    environment:
-      # Use the identical database URL that our standalone main.go falls back to.
-      DATABASE_URL: "host=enterprise_db user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
-      # MOCK JWT SECRET added here as requested for local development!
-      JWT_SECRET: "mock_secret_for_local_dev_only_123"
-      ORDER_CANCEL_TIMEOUT_MINUTES: "15"
-      MIDTRANS_SERVER_KEY: "SB-Mid-server-589pTMBc5JcsLT9DOIZPvjBk"
-      MIDTRANS_CLIENT_KEY: "SB-Mid-client-mvo92Odx54LW7UNH"
+    env_file:
+      - .env
     depends_on:
       - enterprise_db
       - enterprise_cache
@@ -36,13 +30,8 @@ services:
     ports:
       - "5432:5432"
     # Environment variables configure the database upon its initial startup.
-    environment:
-      # Define the default username for our PostgreSQL instance.
-      POSTGRES_USER: shopex_user
-      # Define the password for the default user (keep it simple for local dev, secure in prod).
-      POSTGRES_PASSWORD: shopex_password
-      # Define the name of the initial database to be created.
-      POSTGRES_DB: shopex_db
+    env_file:
+      - .env
     # Volumes persist data so it survives when the container is stopped or restarted.
     volumes:
       # We mount a named volume 'postgres_data' to the standard PostgreSQL data directory in the container.
