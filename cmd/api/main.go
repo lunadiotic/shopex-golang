@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/joho/godotenv"
 	"github.com/midtrans/midtrans-go"
 	amqp "github.com/rabbitmq/amqp091-go"
 	// 'github.com/redis/go-redis/v9' is a type-safe Redis client for Go.
@@ -37,6 +38,10 @@ import (
 
 // The 'main' function is the entry point of our Go application.
 func main() {
+	// Attempt to load .env file if running locally (outside Docker)
+	// It's okay if it fails (e.g. in production Docker where env vars are injected directly)
+	_ = godotenv.Load()
+
 	// Step 1: Initialize Database Connection (PostgreSQL via GORM)
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
