@@ -445,3 +445,389 @@ func main() {
 The developer successfully built the Auth feature. But when they tried to deploy the API container in Docker... **it completely crashed**. 
 
 In **Chapter 3**, we will discover a nasty Docker race condition and see exactly how the developer debugged and fixed it!
+
+---
+
+## Chapter 3: Debugging Real-World Issues
+*(Based on commits: `8663c02`, `e42d2ae`, `13c1c1a`)*
+
+When the developer tried to put the Go API inside Docker, it immediately crashed. Why? Because the Go API boots up in 0.1 seconds, but the Postgres database takes 3-5 seconds to boot. Go tried to connect to a database that wasn't ready yet!
+
+### Step 3.1: Fixing the Docker Race Condition
+To fix this, the developer updated `cmd/api/main.go` to include a **"Retry Loop"**. If the connection fails, Go will sleep for a few seconds and try again.
+
+**Open `cmd/api/main.go` and completely replace the `func main()` block with this updated code:**
+
+```go
+func main() {
+	// Step 1: Initialize Database Connection (PostgreSQL via GORM)
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
+	}
+	
+	var db *gorm.DB
+	var err error
+	
+	// NEW: The Retry Loop
+	// We try to connect 5 times. If Postgres is still booting, we wait 3 seconds.
+	for i := 0; i < 5; i++ {
+		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		if err == nil {
+			break // Connection successful! Escape the loop.
+		}
+		fmt.Printf("⚠️ Database not ready yet, retrying in 3 seconds... (%d/5)\n", i+1)
+		time.Sleep(3 * time.Second)
+	}
+
+	if err != nil {
+		log.Fatalf("Failed to connect to the PostgreSQL database after 5 retries: %v", err)
+	}
+	
+	db.AutoMigrate(&feature_user.User{}) 
+	fmt.Println("✅ Successfully connected to PostgreSQL database.")
+
+	// Step 2: Initialize Cache Connection (Redis)
+	rdb := redis.NewClient(&redis.Options{
+		Addr: "localhost:6379",
+		Password: "shopex_redis_secret",
+		DB: 0,
+	})
+	if err := rdb.Ping(context.Background()).Err(); err != nil {
+		log.Fatalf("Failed to connect to Redis cache: %v", err)
+	}
+	fmt.Println("✅ Successfully connected to Redis cache.")
+
+	// Step 3: Initialize Message Broker Connection (RabbitMQ)
+	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	if err != nil {
+		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
+	}
+	defer conn.Close()
+	fmt.Println("✅ Successfully connected to RabbitMQ broker.")
+
+	// Step 4: Gin Server & Wiring Clean Architecture
+	r := gin.Default()
+
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "Enterprise E-Commerce Core System is Online"})
+	})
+
+	userRepo := feature_user.NewRepository(db)
+	userUseCase := feature_user.NewUseCase(userRepo)
+	feature_user.RegisterRoutes(r, userUseCase) 
+
+	fmt.Println("🚀 Starting API Server on port 8080...")
+	if err := r.Run(":8080"); err != nil {
+		log.Fatalf("Failed to start HTTP server: %v", err)
+	}
+}
+```
+*(Don't forget to add `"time"` to your imports at the top of the file!)*
+
+### Step 3.2: Updating Docker Compose
+The developer also updated `docker-compose.yml` to automatically restart the container if it crashes.
+```yaml
+  api:
+    image: golang:1.26-alpine
+    restart: on-failure # <-- This tells Docker to try again!
+```
+*(Note: During this phase, the developer also encountered a bug where their computer's Go version (1.26) didn't match the Docker image. They fixed it by forcing both to use `golang:1.26-alpine`).*
+
+---
+
+## Chapter 4: Product Catalog & OCC
+*(Based on commit: `daadefc feat: add product catalog vertical slice with OCC stock management`)*
+
+Now that the infrastructure is stable, the developer built the **Product Catalog**.
+
+### The Flash Sale Problem
+If two users click "Buy" on the last iPhone at the exact same millisecond, the database might let both transactions through, resulting in a `-1` stock bug. 
+To fix this, the developer used **Optimistic Concurrency Control (OCC)** by adding a `Version` column. 
+
+### Step 4.1: The Product Folders
+```bash
+mkdir -p internal/feature_product
+```
+
+### Step 4.2: The Domain Layer (`domain.go`)
+Create `internal/feature_product/domain.go`. Paste this complete code:
+```go
+package feature_product
+
+import "context"
+
+type Product struct {
+	ID          uint   `gorm:"primaryKey"`
+	Name        string
+	Description string
+	Price       float64
+	Stock       int
+	CategoryID  uint
+	Version     int    // The secret to handling Flash Sales!
+}
+
+type Category struct {
+	ID          uint   `gorm:"primaryKey"`
+	Name        string `gorm:"uniqueIndex"`
+	Description string
+}
+
+type Repository interface {
+	CreateCategory(ctx context.Context, category *Category) error
+	CreateProduct(ctx context.Context, product *Product) error
+	ListProducts(ctx context.Context) ([]Product, error)
+	GetProduct(ctx context.Context, id uint) (*Product, error)
+	DecrementStock(ctx context.Context, id uint, quantity int) error
+}
+
+type UseCase interface {
+	CreateCategory(ctx context.Context, name, description string) (*Category, error)
+	CreateProduct(ctx context.Context, name, description string, price float64, stock int, categoryID uint) (*Product, error)
+	ListProducts(ctx context.Context) ([]Product, error)
+	DecrementStock(ctx context.Context, id uint, quantity int) error
+}
+
+var (
+	ErrOCCConflict       = context.DeadlineExceeded // Mock error for now
+	ErrInsufficientStock = context.Canceled         // Mock error for now
+)
+```
+
+### Step 4.3: Implementing OCC in Postgres (`repository.go`)
+Create `internal/feature_product/repository.go`. This is where the magic happens. Look closely at the `DecrementStock` function!
+```go
+package feature_product
+
+import (
+	"context"
+	"gorm.io/gorm"
+)
+
+type pgRepository struct {
+	db *gorm.DB
+}
+
+func NewRepository(db *gorm.DB) Repository {
+	return &pgRepository{db: db}
+}
+
+func (r *pgRepository) CreateCategory(ctx context.Context, category *Category) error {
+	return r.db.WithContext(ctx).Create(category).Error
+}
+
+func (r *pgRepository) CreateProduct(ctx context.Context, product *Product) error {
+	return r.db.WithContext(ctx).Create(product).Error
+}
+
+func (r *pgRepository) ListProducts(ctx context.Context) ([]Product, error) {
+	var products []Product
+	err := r.db.WithContext(ctx).Find(&products).Error
+	return products, err
+}
+
+func (r *pgRepository) GetProduct(ctx context.Context, id uint) (*Product, error) {
+	var product Product
+	err := r.db.WithContext(ctx).First(&product, id).Error
+	return &product, err
+}
+
+// DecrementStock safely reduces stock using Optimistic Concurrency Control (OCC).
+func (r *pgRepository) DecrementStock(ctx context.Context, id uint, quantity int) error {
+	var product Product
+	if err := r.db.WithContext(ctx).First(&product, id).Error; err != nil {
+		return err
+	}
+
+	if product.Stock < quantity {
+		return ErrInsufficientStock
+	}
+
+	// EXECUTE OCC DECREMENT
+	// We MUST match the currentVersion! If someone else bought it first, the version changed!
+	result := r.db.WithContext(ctx).
+		Model(&Product{}).
+		Where("id = ? AND version = ?", id, product.Version).
+		Updates(map[string]interface{}{
+			"stock":   gorm.Expr("stock - ?", quantity),
+			"version": gorm.Expr("version + 1"), // Increase version for the next buyer
+		})
+
+	if result.Error != nil {
+		return result.Error
+	}
+
+	// If RowsAffected is 0, it means another user bought the item a millisecond faster!
+	if result.RowsAffected == 0 {
+		return ErrOCCConflict
+	}
+	return nil
+}
+```
+
+### Step 4.4: The Business Logic Layer (`usecase.go`)
+Create `internal/feature_product/usecase.go`.
+```go
+package feature_product
+
+import (
+	"context"
+	"errors"
+)
+
+type productUseCase struct {
+	repo Repository
+}
+
+func NewUseCase(repo Repository) UseCase {
+	return &productUseCase{repo: repo}
+}
+
+func (uc *productUseCase) CreateCategory(ctx context.Context, name, description string) (*Category, error) {
+	if name == "" {
+		return nil, errors.New("category name is required")
+	}
+	category := &Category{Name: name, Description: description}
+	if err := uc.repo.CreateCategory(ctx, category); err != nil {
+		return nil, errors.New("failed to create category")
+	}
+	return category, nil
+}
+
+func (uc *productUseCase) CreateProduct(ctx context.Context, name, description string, price float64, stock int, categoryID uint) (*Product, error) {
+	product := &Product{
+		Name:        name,
+		Description: description,
+		Price:       price,
+		Stock:       stock,
+		CategoryID:  categoryID,
+		Version:     1, // Initial OCC version
+	}
+	if err := uc.repo.CreateProduct(ctx, product); err != nil {
+		return nil, errors.New("failed to create product")
+	}
+	return product, nil
+}
+
+func (uc *productUseCase) ListProducts(ctx context.Context) ([]Product, error) {
+	return uc.repo.ListProducts(ctx)
+}
+
+func (uc *productUseCase) DecrementStock(ctx context.Context, id uint, quantity int) error {
+	if quantity <= 0 {
+		return errors.New("quantity must be positive")
+	}
+	return uc.repo.DecrementStock(ctx, id, quantity)
+}
+```
+
+### Step 4.5: The HTTP Layer (`handler.go`)
+Create `internal/feature_product/handler.go`. Notice how we pass `authMiddleware` into the routes to protect Admin endpoints!
+```go
+package feature_product
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"github.com/gin-gonic/gin"
+)
+
+type HTTPHandler struct {
+	useCase UseCase
+}
+
+func RegisterRoutes(r *gin.Engine, uc UseCase, authMiddleware gin.HandlerFunc) {
+	h := &HTTPHandler{useCase: uc}
+	r.GET("/products", h.ListProducts)
+
+	admin := r.Group("/")
+	admin.Use(authMiddleware)
+	{
+		admin.POST("/categories", h.CreateCategory)
+		admin.POST("/products", h.CreateProduct)
+		admin.POST("/products/:id/decrement_stock", h.DecrementStock)
+	}
+}
+
+type reqCategory struct {
+	Name        string `json:"name" binding:"required"`
+	Description string `json:"description"`
+}
+
+func (h *HTTPHandler) CreateCategory(c *gin.Context) {
+	var req reqCategory
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	cat, err := h.useCase.CreateCategory(c.Request.Context(), req.Name, req.Description)
+	if err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"category": cat})
+}
+
+type reqProduct struct {
+	Name        string  `json:"name" binding:"required"`
+	Description string  `json:"description"`
+	Price       float64 `json:"price" binding:"required,gt=0"`
+	Stock       int     `json:"stock" binding:"min=0"`
+	CategoryID  uint    `json:"category_id" binding:"required"`
+}
+
+func (h *HTTPHandler) CreateProduct(c *gin.Context) {
+	var req reqProduct
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	prod, err := h.useCase.CreateProduct(c.Request.Context(), req.Name, req.Description, req.Price, req.Stock, req.CategoryID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"product": prod})
+}
+
+func (h *HTTPHandler) ListProducts(c *gin.Context) {
+	products, err := h.useCase.ListProducts(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"products": products})
+}
+
+type reqDecrement struct {
+	Quantity int `json:"quantity" binding:"required,gt=0"`
+}
+
+func (h *HTTPHandler) DecrementStock(c *gin.Context) {
+	idParam := c.Param("id")
+	id, _ := strconv.ParseUint(idParam, 10, 32)
+
+	var req reqDecrement
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	err := h.useCase.DecrementStock(c.Request.Context(), uint(id), req.Quantity)
+	if err != nil {
+		if errors.Is(err, ErrOCCConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Item sold out to another user!"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "success"})
+}
+```
+
+### What happens next?
+In **Chapter 5**, we will build the Shopping Cart using **Redis** for lightning-fast memory access!
