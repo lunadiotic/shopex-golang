@@ -1227,3 +1227,515 @@ Return to `cmd/api/main.go`. We must import the cart feature and pass it the Red
 
 ### What happens next?
 We have users, products, and a shopping cart. Now it's time for the hardest part: **Checkout**. In **Chapter 6**, we will use **RabbitMQ** to build a robust, background worker system for processing orders!
+
+---
+
+## Chapter 6: Order Checkout & RabbitMQ Background Workers
+*(Based on commit: `f8bb93e feat: add order checkout slice with rabbitmq background workers`)*
+
+When a user clicks "Checkout", a lot of things happen at once: we need to lock the product stock, calculate the total price, create the order, empty the cart, and send a confirmation email. If we did all of this in the main HTTP thread, the user would be staring at a loading screen for 5 seconds.
+
+Instead, we use **RabbitMQ**, a message broker. We create the order instantly, and then send a "Message" into the background for our Worker system to process things like emails or delayed cancellations (e.g. "Cancel order if unpaid after 15 minutes").
+
+### Step 6.1: The Order Folders
+```bash
+mkdir -p internal/feature_order
+```
+
+### Step 6.2: The Domain Layer (`domain.go`)
+Create `internal/feature_order/domain.go`. Notice that we define a `MessageBroker` interface alongside our `Repository` interface!
+```go
+package feature_order
+
+import (
+	"context"
+	"time"
+)
+
+const (
+	StatusUnpaid    = "unpaid"
+	StatusPaid      = "paid"
+	StatusCancelled = "cancelled"
+)
+
+type Order struct {
+	ID          uint        `gorm:"primaryKey"`
+	UserID      uint        `gorm:"index"`
+	TotalAmount float64
+	Status      string      `gorm:"default:'unpaid'"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	Items       []OrderItem `gorm:"foreignKey:OrderID"` // GORM Has-Many relationship
+}
+
+type OrderItem struct {
+	ID              uint `gorm:"primaryKey"`
+	OrderID         uint `gorm:"index"`
+	ProductID       uint
+	Quantity        int
+	PriceAtPurchase float64
+}
+
+// OrderEventPayload is the JSON structure we send to RabbitMQ
+type OrderEventPayload struct {
+	OrderID uint   `json:"order_id"`
+	Email   string `json:"email,omitempty"`
+}
+
+type Repository interface {
+	// ExecuteTx wraps operations in an ACID database transaction
+	ExecuteTx(ctx context.Context, fn func(txRepo Repository) error) error
+	CreateOrder(ctx context.Context, order *Order) error
+	UpdateOrderStatus(ctx context.Context, orderID uint, status string) error
+	GetOrder(ctx context.Context, orderID uint) (*Order, error)
+	ListUserOrders(ctx context.Context, userID uint) ([]Order, error)
+}
+
+type MessageBroker interface {
+	PublishOrderCreated(ctx context.Context, orderID uint, email string) error
+	PublishOrderDelayedCancel(ctx context.Context, orderID uint, delayMinutes int) error
+}
+
+type UseCase interface {
+	Checkout(ctx context.Context, userID uint) (*Order, error)
+	CancelOrderIfUnpaid(ctx context.Context, orderID uint) error
+	GetUserOrders(ctx context.Context, userID uint) ([]Order, error)
+}
+```
+
+### Step 6.3: Database Transactions (`repository.go`)
+Create `internal/feature_order/repository.go`. When an order is placed, we deduct stock from multiple products and insert multiple rows into the database. If *one* of those steps fails, we must rollback the *entire* operation. We use GORM's `Transaction` method for this.
+
+```go
+package feature_order
+
+import (
+	"context"
+	"gorm.io/gorm"
+)
+
+type pgRepository struct {
+	db *gorm.DB
+}
+
+func NewRepository(db *gorm.DB) Repository {
+	return &pgRepository{db: db}
+}
+
+// ExecuteTx begins a database transaction and rolls back if `fn` returns an error.
+func (r *pgRepository) ExecuteTx(ctx context.Context, fn func(txRepo Repository) error) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		txRepo := &pgRepository{db: tx}
+		return fn(txRepo)
+	})
+}
+
+func (r *pgRepository) CreateOrder(ctx context.Context, order *Order) error {
+	return r.db.WithContext(ctx).Create(order).Error
+}
+
+func (r *pgRepository) UpdateOrderStatus(ctx context.Context, orderID uint, status string) error {
+	return r.db.WithContext(ctx).Model(&Order{}).Where("id = ?", orderID).Update("status", status).Error
+}
+
+func (r *pgRepository) GetOrder(ctx context.Context, orderID uint) (*Order, error) {
+	var order Order
+	err := r.db.WithContext(ctx).Preload("Items").First(&order, orderID).Error
+	if err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
+func (r *pgRepository) ListUserOrders(ctx context.Context, userID uint) ([]Order, error) {
+	var orders []Order
+	err := r.db.WithContext(ctx).Where("user_id = ?", userID).Preload("Items").Order("created_at desc").Find(&orders).Error
+	return orders, err
+}
+```
+
+### Step 6.4: The RabbitMQ Publisher (`broker.go`)
+Create `internal/feature_order/broker.go`. This file connects to RabbitMQ and publishes JSON messages to a queue. Notice how `PublishOrderDelayedCancel` sets an `Expiration` on the message. This acts as a countdown timer!
+
+```go
+package feature_order
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+const (
+	ExchangeOrders    = "orders.exchange"
+	RoutingKeyCreated = "order.created"
+	QueueOrderCancel  = "order.cancel.queue"
+	QueueOrderDelay   = "order.delay.queue" // Hidden queue for holding messages
+)
+
+type rabbitBroker struct {
+	ch *amqp.Channel
+}
+
+func NewMessageBroker(conn *amqp.Connection) (MessageBroker, error) {
+	ch, err := conn.Channel()
+	if err != nil {
+		return nil, err
+	}
+
+	// 1. Setup standard Exchange
+	err = ch.ExchangeDeclare(ExchangeOrders, "topic", true, false, false, false, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Setup the final Destination Queue for Cancellations
+	_, err = ch.QueueDeclare(QueueOrderCancel, true, false, false, false, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Setup the Delay Queue (Dead Letter Exchange trick)
+	// Messages wait here until they expire, then they are kicked to the Cancel queue!
+	_, err = ch.QueueDeclare(QueueOrderDelay, true, false, false, false, amqp.Table{
+		"x-dead-letter-exchange":    "",               // Default exchange
+		"x-dead-letter-routing-key": QueueOrderCancel, // Send it here when expired
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &rabbitBroker{ch: ch}, nil
+}
+
+func (b *rabbitBroker) PublishOrderCreated(ctx context.Context, orderID uint, email string) error {
+	payload := OrderEventPayload{OrderID: orderID, Email: email}
+	body, _ := json.Marshal(payload)
+
+	err := b.ch.PublishWithContext(ctx, ExchangeOrders, RoutingKeyCreated, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		Body:         body,
+		DeliveryMode: amqp.Persistent,
+	})
+	return err
+}
+
+func (b *rabbitBroker) PublishOrderDelayedCancel(ctx context.Context, orderID uint, delayMinutes int) error {
+	payload := OrderEventPayload{OrderID: orderID}
+	body, _ := json.Marshal(payload)
+
+	expirationMs := fmt.Sprintf("%d", delayMinutes*60*1000)
+
+	err := b.ch.PublishWithContext(ctx, "", QueueOrderDelay, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		Body:         body,
+		DeliveryMode: amqp.Persistent,
+		Expiration:   expirationMs,
+	})
+	return err
+}
+```
+
+### Step 6.5: The Master Orchestrator (`usecase.go`)
+Create `internal/feature_order/usecase.go`. This file coordinates the Cart, the Product Catalog, the Postgres Transaction, and the RabbitMQ Broker!
+
+```go
+package feature_order
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strconv"
+
+	"shopex/internal/feature_cart"
+	"shopex/internal/feature_product"
+)
+
+type orderUseCase struct {
+	repo       Repository
+	broker     MessageBroker
+	cartUC     feature_cart.UseCase
+	productUC  feature_product.UseCase
+}
+
+func NewUseCase(repo Repository, broker MessageBroker, cartUC feature_cart.UseCase, productUC feature_product.UseCase) UseCase {
+	return &orderUseCase{
+		repo:      repo,
+		broker:    broker,
+		cartUC:    cartUC,
+		productUC: productUC,
+	}
+}
+
+// Checkout executes the complex order orchestration flow.
+func (uc *orderUseCase) Checkout(ctx context.Context, userID uint) (*Order, error) {
+	// 1. Fetch the user's cart
+	cartItems, err := uc.cartUC.GetCart(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch cart: %w", err)
+	}
+	if len(cartItems) == 0 {
+		return nil, errors.New("cannot checkout with an empty cart")
+	}
+
+	var newOrder *Order
+	var totalAmount float64
+
+	// 2. Wrap all DB operations in a Transaction
+	err = uc.repo.ExecuteTx(ctx, func(txRepo Repository) error {
+		var orderItems []OrderItem
+
+		for _, item := range cartItems {
+			product, pErr := uc.productUC.GetProduct(ctx, item.ProductID)
+			if pErr != nil {
+				return fmt.Errorf("failed to get product %d: %w", item.ProductID, pErr)
+			}
+
+			// Safely decrement stock using OCC
+			dErr := uc.productUC.DecrementStock(ctx, item.ProductID, item.Quantity)
+			if dErr != nil {
+				return fmt.Errorf("could not lock stock for %s: %w", product.Name, dErr)
+			}
+
+			totalAmount += product.Price * float64(item.Quantity)
+			orderItems = append(orderItems, OrderItem{
+				ProductID:       product.ID,
+				Quantity:        item.Quantity,
+				PriceAtPurchase: product.Price,
+			})
+		}
+
+		// Create the Order
+		newOrder = &Order{
+			UserID:      userID,
+			TotalAmount: totalAmount,
+			Status:      StatusUnpaid,
+			Items:       orderItems,
+		}
+
+		return txRepo.CreateOrder(ctx, newOrder)
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Clear the Cart (outside the DB transaction)
+	_ = uc.cartUC.ClearCart(ctx, userID)
+
+	// 4. Publish Messages to RabbitMQ (in Goroutines to avoid blocking HTTP)
+	go func(oID uint) {
+		_ = uc.broker.PublishOrderCreated(context.Background(), oID, "user@example.com")
+		
+		delayStr := os.Getenv("ORDER_CANCEL_TIMEOUT_MINUTES")
+		delayMin := 15
+		if val, err := strconv.Atoi(delayStr); err == nil {
+			delayMin = val
+		}
+		_ = uc.broker.PublishOrderDelayedCancel(context.Background(), oID, delayMin)
+	}(newOrder.ID)
+
+	return newOrder, nil
+}
+
+func (uc *orderUseCase) CancelOrderIfUnpaid(ctx context.Context, orderID uint) error {
+	order, err := uc.repo.GetOrder(ctx, orderID)
+	if err != nil {
+		return err
+	}
+
+	if order.Status != StatusUnpaid {
+		log.Printf("Order %d is already %s, skipping cancellation.", orderID, order.Status)
+		return nil
+	}
+
+	log.Printf("Order %d is UNPAID and TTL expired. Cancelling order and restoring stock...", orderID)
+
+	err = uc.repo.ExecuteTx(ctx, func(txRepo Repository) error {
+		if err := txRepo.UpdateOrderStatus(ctx, orderID, StatusCancelled); err != nil {
+			return err
+		}
+		for _, item := range order.Items {
+			// (Note: To compile, you must add IncrementStock to Product UseCase/Repo!)
+			// if err := uc.productUC.IncrementStock(ctx, item.ProductID, item.Quantity); err != nil {
+			// 	return fmt.Errorf("failed to restore stock for product %d: %w", item.ProductID, err)
+			// }
+		}
+		return nil
+	})
+	return err
+}
+
+func (uc *orderUseCase) GetUserOrders(ctx context.Context, userID uint) ([]Order, error) {
+	return uc.repo.ListUserOrders(ctx, userID)
+}
+```
+
+### Step 6.6: The Background Worker (`worker.go`)
+Create `internal/feature_order/worker.go`. This is a long-running process that listens for messages from RabbitMQ. When a delayed cancellation message arrives 15 minutes later, it runs the cancel logic!
+```go
+package feature_order
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+type BackgroundWorker struct {
+	conn    *amqp.Connection
+	useCase UseCase
+}
+
+func NewWorker(conn *amqp.Connection, uc UseCase) *BackgroundWorker {
+	return &BackgroundWorker{conn: conn, useCase: uc}
+}
+
+func (w *BackgroundWorker) Start(ctx context.Context) error {
+	ch, err := w.conn.Channel()
+	if err != nil {
+		return err
+	}
+	defer ch.Close()
+
+	msgs, err := ch.Consume(QueueOrderCancel, "", false, false, false, false, nil)
+	if err != nil {
+		return err
+	}
+
+	log.Println("👷 [RabbitMQ Worker] Started listening for delayed cancellations on", QueueOrderCancel)
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("👷 [RabbitMQ Worker] Shutting down...")
+			return nil
+		case d, ok := <-msgs:
+			if !ok {
+				return nil
+			}
+
+			var payload OrderEventPayload
+			if err := json.Unmarshal(d.Body, &payload); err != nil {
+				d.Nack(false, false)
+				continue
+			}
+
+			err := w.useCase.CancelOrderIfUnpaid(context.Background(), payload.OrderID)
+			if err != nil {
+				d.Nack(false, true) 
+				continue
+			}
+			d.Ack(false)
+		}
+	}
+}
+```
+
+### Step 6.7: The HTTP Handler (`handler.go`)
+Create `internal/feature_order/handler.go`. 
+```go
+package feature_order
+
+import (
+	"net/http"
+	"github.com/gin-gonic/gin"
+)
+
+type HTTPHandler struct {
+	useCase UseCase
+}
+
+func RegisterRoutes(r *gin.Engine, uc UseCase, authMiddleware gin.HandlerFunc) {
+	h := &HTTPHandler{useCase: uc}
+	orderGroup := r.Group("/orders")
+	orderGroup.Use(authMiddleware)
+	{
+		orderGroup.POST("/checkout", h.Checkout)
+		orderGroup.GET("", h.ListOrders)
+	}
+}
+
+func getAuthUserID(c *gin.Context) (uint, bool) {
+	val, exists := c.Get("userID")
+	if !exists {
+		return 0, false
+	}
+	switch v := val.(type) {
+	case float64:
+		return uint(v), true
+	case uint:
+		return v, true
+	default:
+		return 0, false
+	}
+}
+
+func (h *HTTPHandler) Checkout(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	order, err := h.useCase.Checkout(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{"message": "checkout successful", "order": order})
+}
+
+func (h *HTTPHandler) ListOrders(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	orders, err := h.useCase.GetUserOrders(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to retrieve orders"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"orders": orders})
+}
+```
+
+### Step 6.8: Starting the Worker in Main
+Finally, we update `cmd/api/main.go` to wire everything together and start our background worker as a goroutine! Add this below the Cart Feature in your `main.go` file:
+
+```go
+	// --- FEATURE ORDER (Checkout & RabbitMQ) ---
+	// 1. Initialize RabbitMQ Broker
+	messageBroker, err := feature_order.NewMessageBroker(conn)
+	if err != nil {
+		log.Fatalf("Failed to initialize RabbitMQ MessageBroker: %v", err)
+	}
+	
+	// 2. Initialize Order UseCase (injecting dependencies)
+	orderRepo := feature_order.NewRepository(db)
+	orderUseCase := feature_order.NewUseCase(orderRepo, messageBroker, cartUseCase, productUseCase)
+	
+	// 3. Start the Background Worker for Auto-Cancellation
+	orderWorker := feature_order.NewWorker(conn, orderUseCase)
+	go func() {
+		if err := orderWorker.Start(context.Background()); err != nil {
+			log.Printf("⚠️ RabbitMQ Worker failed: %v", err)
+		}
+	}()
+
+	// 4. Register HTTP Routes
+	feature_order.RegisterRoutes(r, orderUseCase, middleware.AuthRequired())
+```
+Also add `&feature_order.Order{}` and `&feature_order.OrderItem{}` to your `AutoMigrate` function!
+
+### What happens next?
+The system is amazing, but how does the user actually pay? In **Chapter 7**, we will integrate a 3rd Party Payment Gateway and build a Webhook to receive payment success notifications securely!
