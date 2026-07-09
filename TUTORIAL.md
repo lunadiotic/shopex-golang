@@ -831,3 +831,399 @@ func (h *HTTPHandler) DecrementStock(c *gin.Context) {
 
 ### What happens next?
 In **Chapter 5**, we will build the Shopping Cart using **Redis** for lightning-fast memory access!
+
+---
+
+## Chapter 5: The Redis Shopping Cart
+*(Based on commits: `65c0780`, `35d9a42`, `05970ec`)*
+
+E-Commerce shopping carts are constantly changing. If we used Postgres to store the cart, our database would be overwhelmed with `UPDATE` statements every time a user clicked "+" or "-" on an item quantity. Instead, we use **Redis**, an in-memory database that is incredibly fast.
+
+### Step 5.1: The Cart Folders
+```bash
+mkdir -p internal/feature_cart
+```
+
+### Step 5.2: The Domain Layer (`domain.go`)
+Create `internal/feature_cart/domain.go`. Notice how we don't use GORM tags here, because we aren't using Postgres!
+```go
+package feature_cart
+
+import (
+	"context"
+)
+
+type CartItem struct {
+	ProductID uint `json:"product_id"`
+	Quantity  int  `json:"quantity"`
+}
+
+type Repository interface {
+	AddItem(ctx context.Context, userID uint, productID uint, quantity int) error
+	UpdateItem(ctx context.Context, userID uint, productID uint, quantity int) error
+	RemoveItem(ctx context.Context, userID uint, productID uint) error
+	GetCart(ctx context.Context, userID uint) ([]CartItem, error)
+	ClearCart(ctx context.Context, userID uint) error
+}
+
+type UseCase interface {
+	AddItem(ctx context.Context, userID uint, productID uint, quantity int) error
+	UpdateItem(ctx context.Context, userID uint, productID uint, quantity int) error
+	RemoveItem(ctx context.Context, userID uint, productID uint) error
+	GetCart(ctx context.Context, userID uint) ([]CartItem, error)
+	ClearCart(ctx context.Context, userID uint) error
+}
+```
+
+### Step 5.3: Redis Hash Sets (`repository.go`)
+Create `internal/feature_cart/repository.go`. The developer used Redis **Hash Sets** (`HSet` and `HGetAll`) to store the cart. A Hash Set is like a dictionary inside Redis. For a user, the "key" is `cart:123` (their User ID). Inside that key, the "fields" are the Product IDs, and the "values" are the Quantities.
+
+```go
+package feature_cart
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"github.com/redis/go-redis/v9"
+)
+
+type redisRepository struct {
+	client *redis.Client
+}
+
+func NewRepository(client *redis.Client) Repository {
+	return &redisRepository{client: client}
+}
+
+// getCartKey is a helper to format the Redis key string based on UserID
+func getCartKey(userID uint) string {
+	return fmt.Sprintf("cart:%d", userID)
+}
+
+func (r *redisRepository) AddItem(ctx context.Context, userID uint, productID uint, quantity int) error {
+	key := getCartKey(userID)
+	field := strconv.FormatUint(uint64(productID), 10)
+	
+	// HIncrBy adds the quantity to the existing quantity. If the item isn't in the cart yet, it starts at 0.
+	return r.client.HIncrBy(ctx, key, field, int64(quantity)).Err()
+}
+
+func (r *redisRepository) UpdateItem(ctx context.Context, userID uint, productID uint, quantity int) error {
+	key := getCartKey(userID)
+	field := strconv.FormatUint(uint64(productID), 10)
+	
+	// HSet sets the EXACT value (useful for when a user types "5" into the quantity box)
+	return r.client.HSet(ctx, key, field, quantity).Err()
+}
+
+func (r *redisRepository) RemoveItem(ctx context.Context, userID uint, productID uint) error {
+	key := getCartKey(userID)
+	field := strconv.FormatUint(uint64(productID), 10)
+	
+	// HDel completely deletes the product from the cart
+	return r.client.HDel(ctx, key, field).Err()
+}
+
+func (r *redisRepository) GetCart(ctx context.Context, userID uint) ([]CartItem, error) {
+	key := getCartKey(userID)
+	
+	// HGetAll fetches all Products and Quantities for this user
+	res, err := r.client.HGetAll(ctx, key).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	var items []CartItem
+	for prodIDStr, qtyStr := range res {
+		prodID, _ := strconv.ParseUint(prodIDStr, 10, 32)
+		qty, _ := strconv.Atoi(qtyStr)
+		
+		items = append(items, CartItem{
+			ProductID: uint(prodID),
+			Quantity:  qty,
+		})
+	}
+	
+	return items, nil
+}
+
+func (r *redisRepository) ClearCart(ctx context.Context, userID uint) error {
+	key := getCartKey(userID)
+	return r.client.Del(ctx, key).Err()
+}
+```
+
+### Step 5.4: Dependency Injection (`usecase.go`)
+Create `internal/feature_cart/usecase.go`. The Cart needs to talk to the Product Catalog to make sure a user can't put 100 iPhones in their cart if we only have 5 in stock! To do this, we inject the `feature_product.UseCase` into the Cart UseCase.
+
+```go
+package feature_cart
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"shopex/internal/feature_product"
+)
+
+type cartUseCase struct {
+	repo      Repository
+	productUC feature_product.UseCase // <--- Dependency Injection!
+}
+
+func NewUseCase(repo Repository, productUC feature_product.UseCase) UseCase {
+	return &cartUseCase{
+		repo:      repo,
+		productUC: productUC,
+	}
+}
+
+func (uc *cartUseCase) AddItem(ctx context.Context, userID uint, productID uint, quantity int) error {
+	if quantity <= 0 {
+		return errors.New("quantity must be strictly positive")
+	}
+
+	// Ask the Product feature if this product even exists
+	product, err := uc.productUC.GetProduct(ctx, productID)
+	if err != nil {
+		return fmt.Errorf("failed to fetch product: %w", err)
+	}
+
+	// Check how many are ALREADY in the user's cart
+	cartItems, _ := uc.GetCart(ctx, userID)
+	currentQty := 0
+	for _, item := range cartItems {
+		if item.ProductID == productID {
+			currentQty = item.Quantity
+			break
+		}
+	}
+
+	// Validate against real database stock!
+	if currentQty + quantity > product.Stock {
+		return fmt.Errorf("cannot add %d items, only %d left in stock", quantity, product.Stock)
+	}
+
+	return uc.repo.AddItem(ctx, userID, productID, quantity)
+}
+
+func (uc *cartUseCase) UpdateItem(ctx context.Context, userID uint, productID uint, quantity int) error {
+	if quantity <= 0 {
+		return errors.New("quantity must be strictly positive")
+	}
+
+	product, err := uc.productUC.GetProduct(ctx, productID)
+	if err != nil {
+		return fmt.Errorf("failed to fetch product: %w", err)
+	}
+
+	if quantity > product.Stock {
+		return fmt.Errorf("cannot update to %d items, only %d left in stock", quantity, product.Stock)
+	}
+
+	return uc.repo.UpdateItem(ctx, userID, productID, quantity)
+}
+
+func (uc *cartUseCase) RemoveItem(ctx context.Context, userID uint, productID uint) error {
+	return uc.repo.RemoveItem(ctx, userID, productID)
+}
+
+func (uc *cartUseCase) GetCart(ctx context.Context, userID uint) ([]CartItem, error) {
+	return uc.repo.GetCart(ctx, userID)
+}
+
+func (uc *cartUseCase) ClearCart(ctx context.Context, userID uint) error {
+	return uc.repo.ClearCart(ctx, userID)
+}
+```
+
+### Step 5.5: The Hidden JWT Bug (`handler.go`)
+Create `internal/feature_cart/handler.go`. 
+When the developer originally tested the Cart, their server crashed with a "type assertion panic". 
+
+Why? In Go, when you parse a JWT token, the underlying JSON parser sees numbers (like User ID `1`) and assumes they are decimal numbers (`float64`). The developer tried to cast it as an `int` directly, and Go panicked.
+Look at the `getAuthUserID` helper function to see exactly how they fixed this sneaky bug!
+
+```go
+package feature_cart
+
+import (
+	"net/http"
+	"strconv"
+	"github.com/gin-gonic/gin"
+)
+
+type HTTPHandler struct {
+	useCase UseCase
+}
+
+func RegisterRoutes(r *gin.Engine, uc UseCase, authMiddleware gin.HandlerFunc) {
+	h := &HTTPHandler{useCase: uc}
+
+	cartGroup := r.Group("/cart")
+	cartGroup.Use(authMiddleware)
+	{
+		cartGroup.GET("", h.GetCart)
+		cartGroup.POST("/items", h.AddItem)
+		cartGroup.PUT("/items/:product_id", h.UpdateItem)
+		cartGroup.DELETE("/items/:product_id", h.RemoveItem)
+		cartGroup.DELETE("", h.ClearCart)
+	}
+}
+
+// BUG FIX: The JWT parser returns numbers as float64, not uint!
+func getAuthUserID(c *gin.Context) (uint, bool) {
+	val, exists := c.Get("userID")
+	if !exists {
+		return 0, false
+	}
+	// We must safely check the type using a switch statement
+	switch v := val.(type) {
+	case float64:
+		return uint(v), true
+	case uint:
+		return v, true
+	default:
+		return 0, false
+	}
+}
+
+func (h *HTTPHandler) GetCart(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	items, err := h.useCase.GetCart(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch cart"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+type reqAddItem struct {
+	ProductID uint `json:"product_id" binding:"required"`
+	Quantity  int  `json:"quantity" binding:"required,gt=0"`
+}
+
+func (h *HTTPHandler) AddItem(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	var req reqAddItem
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	err := h.useCase.AddItem(c.Request.Context(), userID, req.ProductID, req.Quantity)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "item added to cart"})
+}
+
+type reqUpdateItem struct {
+	Quantity int `json:"quantity" binding:"required,gt=0"`
+}
+
+func (h *HTTPHandler) UpdateItem(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	productID, _ := strconv.ParseUint(c.Param("product_id"), 10, 32)
+
+	var req reqUpdateItem
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	err := h.useCase.UpdateItem(c.Request.Context(), userID, uint(productID), req.Quantity)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "cart item quantity updated"})
+}
+
+func (h *HTTPHandler) RemoveItem(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	productID, _ := strconv.ParseUint(c.Param("product_id"), 10, 32)
+	err := h.useCase.RemoveItem(c.Request.Context(), userID, uint(productID))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to remove item"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "item removed"})
+}
+
+func (h *HTTPHandler) ClearCart(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	err := h.useCase.ClearCart(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear cart"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "cart cleared"})
+}
+```
+
+### Step 5.6: Wiring it into Main
+Return to `cmd/api/main.go`. We must import the cart feature and pass it the Redis connection and the Product UseCase. Update the bottom of `main.go` to match this:
+
+```go
+	// ... (Database and Redis setup from Chapter 3)
+
+	// Step 4: Gin Server & Wiring Clean Architecture
+	r := gin.Default()
+
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "Enterprise E-Commerce Core System is Online"})
+	})
+
+	// Auth Feature
+	userRepo := feature_user.NewRepository(db)
+	userUseCase := feature_user.NewUseCase(userRepo)
+	feature_user.RegisterRoutes(r, userUseCase) 
+
+	// NEW: Product Feature
+	productRepo := feature_product.NewRepository(db)
+	productUseCase := feature_product.NewUseCase(productRepo)
+	// We pass a simple AuthMiddleware here to protect admin routes
+	feature_product.RegisterRoutes(r, productUseCase, middleware.AuthRequired())
+
+	// NEW: Cart Feature
+	cartRepo := feature_cart.NewRepository(rdb) // Notice we pass the Redis connection (rdb)
+	cartUseCase := feature_cart.NewUseCase(cartRepo, productUseCase) // Notice we pass the Product UseCase!
+	feature_cart.RegisterRoutes(r, cartUseCase, middleware.AuthRequired())
+
+	fmt.Println("🚀 Starting API Server on port 8080...")
+	if err := r.Run(":8080"); err != nil {
+		log.Fatalf("Failed to start HTTP server: %v", err)
+	}
+}
+```
+
+### What happens next?
+We have users, products, and a shopping cart. Now it's time for the hardest part: **Checkout**. In **Chapter 6**, we will use **RabbitMQ** to build a robust, background worker system for processing orders!
