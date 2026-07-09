@@ -145,5 +145,134 @@ DATABASE_URL="host=localhost user=postgres password=secret dbname=shopex port=54
 ```
 Create a `.gitignore` file and add `.env` to it. This tells Git, "Never upload the `.env` file to the internet!"
 
+---
+
+## Chapter 3: Users & Authentication
+
+Every E-Commerce app needs users. Let's build our very first Clean Architecture feature: **User Registration and Login**.
+
+Create a new folder: `internal/feature_user/`
+
+### 3.1 The Domain (`domain.go`)
+First, we define our Nouns (Structs) and our Rules (Interfaces).
+
+```go
+type User struct {
+    ID       uint   `gorm:"primaryKey"`
+    Email    string `gorm:"unique"`
+    Password string
+}
+
+// The Rules for our Database
+type Repository interface {
+    Create(ctx context.Context, user *User) error
+    FindByEmail(ctx context.Context, email string) (*User, error)
+}
+```
+*Note:* The `gorm` tags tell our database how to build the tables (e.g., make sure no two users have the same email).
+
+### 3.2 The Repository (`repository.go`)
+Now we write the code that actually talks to Postgres.
+
+```go
+type pgRepository struct {
+    db *gorm.DB
+}
+
+func (r *pgRepository) Create(ctx context.Context, user *User) error {
+    // This translates to: INSERT INTO users (email, password) VALUES (...)
+    return r.db.WithContext(ctx).Create(user).Error
+}
+```
+Because of the `(r *pgRepository)` receiver, the `Create` function belongs exclusively to Postgres.
+
+### 3.3 The Brains (`usecase.go`)
+This is where the magic happens. We never save raw passwords to the database because if we get hacked, the hackers will know everyone's password. 
+
+Instead, we **Hash** them using a library called BCrypt.
+
+```go
+import "golang.org/x/crypto/bcrypt"
+
+func (u *usecase) Register(ctx context.Context, email, password string) error {
+    // 1. Hash the password
+    hashedBytes, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+    
+    // 2. Create the User noun
+    newUser := &User{
+        Email:    email,
+        Password: string(hashedBytes),
+    }
+
+    // 3. Tell the Repository to save it
+    return u.repo.Create(ctx, newUser)
+}
+```
+
+When a user logs in, we generate a **JWT (JSON Web Token)**. A JWT is like a digital VIP wristband. Once the user proves their password is correct, we hand them this wristband. For every future request (like buying an item), they show us the wristband instead of their password!
+
+---
+
+## Chapter 4: Products & Optimistic Concurrency Control
+
+Now we need things to sell. Let's build the Product Catalog.
+
+Create a new folder: `internal/feature_product/`
+
+### 4.1 The Flash Sale Problem
+Imagine we have **1 iPhone** left in stock.
+Two users click "Buy" at the exact same millisecond. 
+- The database checks the stock for User A: `Stock is 1. Okay to buy!`
+- The database checks the stock for User B: `Stock is 1. Okay to buy!`
+- Both transactions succeed. The stock goes to `-1`. We just sold a phone we do not have!
+
+This is a classic concurrency bug. To solve it, Enterprise APIs use **Optimistic Concurrency Control (OCC)**.
+
+### 4.2 The Solution: The Version Column
+We add a `Version` number to our Product struct.
+
+```go
+type Product struct {
+    ID    uint
+    Name  string
+    Stock int
+    Version int // <-- The Magic OCC Column!
+}
+```
+
+Every time the product is updated, the `Version` goes up by 1.
+
+When User A and User B click "Buy" at the exact same time, the database tries to run this SQL command:
+```sql
+UPDATE products 
+SET stock = stock - 1, version = version + 1 
+WHERE id = 1 AND version = 1;
+```
+
+If User A's command reaches the database one millisecond faster, it succeeds! The stock becomes `0`, and the Version becomes `2`.
+
+When User B's command executes, it looks for a product with `id = 1 AND version = 1`. But the version is now `2`! The database returns `0 Rows Affected`. User B gets an error saying, *"Sorry, out of stock!"*
+
+### 4.3 Implementing OCC in Go
+In our `repository.go`, we use GORM to execute this exact logic:
+
+```go
+func (r *pgRepository) DecrementStock(ctx context.Context, id uint, quantity int, currentVersion int) error {
+    result := r.db.WithContext(ctx).
+        Model(&Product{}).
+        Where("id = ? AND version = ? AND stock >= ?", id, currentVersion, quantity).
+        Updates(map[string]interface{}{
+            "stock":   gorm.Expr("stock - ?", quantity),
+            "version": gorm.Expr("version + 1"),
+        })
+
+    if result.RowsAffected == 0 {
+        return errors.New("optimistic lock exception: stock changed or insufficient")
+    }
+    return nil
+}
+```
+This single block of code is what separates amateur APIs from Enterprise APIs that can handle Black Friday traffic!
+
 ### Up Next...
-Our foundation is built. In **Chapter 3**, we will write our very first Go code to create the User Registration and Login systems!
+In **Chapter 5**, we will build the Shopping Cart using **Redis** for lightning-fast memory access!
