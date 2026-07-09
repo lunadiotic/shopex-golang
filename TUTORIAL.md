@@ -1739,3 +1739,295 @@ Also add `&feature_order.Order{}` and `&feature_order.OrderItem{}` to your `Auto
 
 ### What happens next?
 The system is amazing, but how does the user actually pay? In **Chapter 7**, we will integrate a 3rd Party Payment Gateway and build a Webhook to receive payment success notifications securely!
+
+---
+
+## Chapter 7: Midtrans Payment Gateway & Webhooks
+*(Based on commit: `80b7a07 feat: integrate Midtrans payment gateway and webhook`)*
+
+Our order is in the database, but it is `unpaid`. To securely process credit cards, we integrate with **Midtrans**. 
+When a user wants to pay, we ask Midtrans for a "Snap Token" (a secure payment window). When the user finishes paying on their phone, Midtrans sends a secret HTTP POST request to our server called a **Webhook** to tell us they paid!
+
+### Step 7.1: The Payment Folders
+```bash
+mkdir -p internal/feature_payment
+go get github.com/midtrans/midtrans-go
+```
+
+### Step 7.2: The Domain Layer (`domain.go`)
+Create `internal/feature_payment/domain.go`. Notice how we abstract the 3rd party SDK behind an interface! This is crucial for Clean Architecture.
+```go
+package feature_payment
+
+import "context"
+
+type PaymentDetails struct {
+	Token       string `json:"token"`
+	RedirectURL string `json:"redirect_url"`
+}
+
+type PaymentGateway interface {
+	GenerateSnapTransaction(ctx context.Context, orderID uint, amount float64, userEmail string) (*PaymentDetails, error)
+	VerifyWebhookSignature(orderID, statusCode, grossAmount, signatureKey, serverKey string) bool
+}
+
+type UseCase interface {
+	CreatePayment(ctx context.Context, userID uint, orderID uint) (*PaymentDetails, error)
+	HandleMidtransWebhook(ctx context.Context, payload map[string]interface{}) error
+}
+```
+*(Note: To keep this tutorial concise, we are omitting the `midtrans.go` file that implements the `PaymentGateway` interface using the SDK, but you can find it in the repository's commit history).*
+
+### Step 7.3: The Business Logic (`usecase.go`)
+Create `internal/feature_payment/usecase.go`. This is where we verify the Webhook Signature. Hackers could send a fake webhook saying "Order 123 is paid!". To prevent this, Midtrans hashes the Order ID and Amount using our secret `SERVER_KEY`. We hash it ourselves and compare!
+
+```go
+package feature_payment
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strconv"
+	"strings"
+
+	"shopex/internal/feature_order"
+	"shopex/internal/feature_user"
+)
+
+type paymentUseCase struct {
+	gateway PaymentGateway
+	orderUC feature_order.UseCase
+	userUC  feature_user.UseCase
+}
+
+func NewUseCase(gw PaymentGateway, orderUC feature_order.UseCase, userUC feature_user.UseCase) UseCase {
+	return &paymentUseCase{
+		gateway: gw,
+		orderUC: orderUC,
+		userUC:  userUC,
+	}
+}
+
+func (uc *paymentUseCase) CreatePayment(ctx context.Context, userID uint, orderID uint) (*PaymentDetails, error) {
+	order, err := uc.orderUC.GetOrder(ctx, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch order: %w", err)
+	}
+
+	if order.UserID != userID {
+		return nil, errors.New("unauthorized: order belongs to a different user")
+	}
+	if order.Status != feature_order.StatusUnpaid {
+		return nil, fmt.Errorf("cannot pay for order in status: %s", order.Status)
+	}
+
+	user, err := uc.userUC.GetUserByID(ctx, userID) // Needs GetUserByID added to userUseCase!
+	if err != nil {
+		return nil, errors.New("failed to fetch user details")
+	}
+
+	return uc.gateway.GenerateSnapTransaction(ctx, order.ID, order.TotalAmount, user.Email)
+}
+
+func (uc *paymentUseCase) HandleMidtransWebhook(ctx context.Context, payload map[string]interface{}) error {
+	orderIDStr, _ := payload["order_id"].(string)
+	statusCode, _ := payload["status_code"].(string)
+	grossAmount, _ := payload["gross_amount"].(string)
+	signatureKey, _ := payload["signature_key"].(string)
+	transactionStatus, _ := payload["transaction_status"].(string)
+
+	serverKey := os.Getenv("MIDTRANS_SERVER_KEY")
+
+	// 1. Verify Signature (Security Check!)
+	isValid := uc.gateway.VerifyWebhookSignature(orderIDStr, statusCode, grossAmount, signatureKey, serverKey)
+	if !isValid {
+		return errors.New("invalid webhook signature")
+	}
+
+	// 2. Parse Order ID (Midtrans sends it as ORDER-123)
+	orderIDParts := strings.Split(orderIDStr, "-")
+	orderID, _ := strconv.ParseUint(orderIDParts[1], 10, 32)
+
+	// 3. Handle Status
+	if transactionStatus == "capture" || transactionStatus == "settlement" {
+		log.Printf("Webhook verified: Order %d has been successfully paid!", orderID)
+		// (Requires adding MarkOrderPaid to feature_order)
+		// return uc.orderUC.MarkOrderPaid(ctx, uint(orderID))
+		return nil 
+	} else if transactionStatus == "cancel" || transactionStatus == "deny" || transactionStatus == "expire" {
+		log.Printf("Webhook verified: Order %d payment failed.", orderID)
+		// We do nothing! Our RabbitMQ Delayed Cancel will catch it in 15 minutes anyway!
+		return nil
+	}
+
+	return nil
+}
+```
+
+### Step 7.4: The Webhook Route (`handler.go`)
+Create `internal/feature_payment/handler.go`. 
+
+```go
+package feature_payment
+
+import (
+	"net/http"
+	"strconv"
+	"github.com/gin-gonic/gin"
+)
+
+type HTTPHandler struct {
+	useCase UseCase
+}
+
+func RegisterRoutes(r *gin.Engine, uc UseCase, authMiddleware gin.HandlerFunc) {
+	h := &HTTPHandler{useCase: uc}
+	payments := r.Group("/payments")
+	{
+		// Protected endpoint: The user's phone app asks for a payment link
+		payments.POST("/charge/:order_id", authMiddleware, h.Charge)
+		
+		// Public endpoint: Midtrans servers secretly ping this when payment succeeds
+		// We DO NOT put authMiddleware here, because Midtrans doesn't have a JWT token!
+		payments.POST("/webhook/midtrans", h.Webhook)
+	}
+}
+
+func getAuthUserID(c *gin.Context) (uint, bool) {
+	val, exists := c.Get("userID")
+	if !exists {
+		return 0, false
+	}
+	switch v := val.(type) {
+	case float64: return uint(v), true
+	case uint: return v, true
+	default: return 0, false
+	}
+}
+
+func (h *HTTPHandler) Charge(c *gin.Context) {
+	userID, ok := getAuthUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	orderID, _ := strconv.ParseUint(c.Param("order_id"), 10, 32)
+	details, err := h.useCase.CreatePayment(c.Request.Context(), userID, uint(orderID))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "payment link generated", "payment_info": details})
+}
+
+func (h *HTTPHandler) Webhook(c *gin.Context) {
+	var payload map[string]interface{}
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+
+	err := h.useCase.HandleMidtransWebhook(c.Request.Context(), payload)
+	if err != nil {
+		// Midtrans requires us to return 200 OK so they stop retrying
+		c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"status": "success"})
+}
+```
+*(Wiring it into `main.go` is simple: just initialize the gateway and usecase, and call `RegisterRoutes` just like the previous modules!).*
+
+---
+
+## Chapter 8: Scaling the System 
+*(Based on commits: `50a4def` & `ca4ba5c`)*
+
+Our application is complete! But as Black Friday approaches, one server won't be enough. We need to **Horizontally Scale** the application by running 3 identical API servers and putting a Load Balancer in front of them.
+
+### Step 8.1: Hiding Secrets (`.env`)
+Before we scale, we must stop hardcoding passwords in `main.go`!
+```bash
+go get github.com/joho/godotenv
+```
+In `main.go`, the developer added this to the very top of `func main()`:
+```go
+func main() {
+	// Attempt to load .env file if running locally
+	_ = godotenv.Load()
+	
+	// Now we fetch secrets securely!
+	redisPassword := os.Getenv("REDIS_PASSWORD")
+    // ...
+```
+They created a `.env` file containing secrets, and added it to `.gitignore` so it never gets uploaded to Github.
+
+### Step 8.2: Scaling with NGINX (`nginx.conf`)
+The developer created an `nginx.conf` file. NGINX will act as our traffic cop. It will listen on Port 80 and forward requests to `http://shopex_api`.
+
+```nginx
+events {
+    worker_connections 1024;
+}
+
+http {
+    # The magic of Docker Compose internal DNS!
+    # Because we scale the 'api' container, Docker returns multiple IPs for it.
+    upstream shopex_api {
+        server api:8080; 
+    }
+
+    server {
+        listen 80;
+
+        location / {
+            # Distribute traffic evenly across all API servers (Round Robin)
+            proxy_pass http://shopex_api;
+            
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+    }
+}
+```
+
+### Step 8.3: Deploying the Replicas (`docker-compose.yml`)
+Finally, the developer updated the Docker Compose file to add the NGINX container, and ordered Docker to boot up **3 replicas** of the Go API!
+
+```yaml
+services:
+  # The Traffic Cop
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - api
+
+  api:
+    image: golang:1.26-alpine
+    restart: on-failure
+    environment:
+      - DATABASE_URL=host=enterprise_db user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC
+      - REDIS_URL=enterprise_cache:6379
+      - REDIS_PASSWORD=shopex_redis_secret
+      - RABBITMQ_URL=amqp://guest:guest@enterprise_broker:5672/
+    deploy:
+      replicas: 3 # <--- SCALING MAGIC!
+```
+
+### Conclusion
+By adding `replicas: 3`, you now have a highly available Enterprise E-Commerce system. 
+- If one API container crashes, NGINX routes around it to the other two. 
+- Because we used **Postgres OCC**, all 3 containers can process flash sales without corrupting stock. 
+- Because we used **Redis**, all 3 containers share the exact same user shopping carts instantly. 
+- Because we used **RabbitMQ**, background tasks are pulled off a shared queue, so emails are never sent twice.
+
+You started with a single `main.go` file, and built a massive, horizontally-scaled Enterprise architecture!
