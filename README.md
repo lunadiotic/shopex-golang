@@ -15,11 +15,23 @@ An Enterprise-grade E-Commerce backend built with **Golang**, designed for extre
 
 ## 🏗 Architecture & Patterns
 
-This system adheres strictly to **Clean Architecture** principles (N-Tier):
-- **Domain Layer:** Entities and Repository/UseCase interfaces (`domain.go`).
-- **Data Layer:** Concrete database implementations (`repository.go`).
-- **Business Logic Layer:** Core business rules and orchestration (`usecase.go`).
+This system is built using a powerful combination of enterprise design patterns:
+
+### 1. Domain-Driven Design (DDD) & Bounded Contexts
+Instead of grouping files technically (e.g., all controllers in one folder), the codebase is organized by **Domain Features** (`feature_user`, `feature_cart`, `feature_order`). Each bounded context contains its own Models, Repositories, UseCases, and Handlers, acting as an isolated micro-domain.
+
+### 2. Clean Architecture (N-Tier)
+Inside every Domain Feature folder, we enforce strict layering:
+- **Domain Layer:** Core models and interfaces (`domain.go`).
+- **Data Layer:** Database implementations (`repository.go`).
+- **Business Logic Layer:** The brain of the app (`usecase.go`).
 - **Delivery Layer:** HTTP Handlers and Webhooks (`handler.go`).
+
+### 3. The Repository Pattern
+We abstract raw database queries (GORM/Redis) behind interfaces in the Domain layer. This ensures the Business Logic is completely decoupled from the underlying storage mechanism, making it highly maintainable.
+
+### 4. Test-Driven Development (TDD)
+By utilizing the Repository pattern, we heavily rely on the `testify/mock` library to create "Fake Repositories". This allowed us to write unit tests for our business logic (`usecase_test.go`) without needing a live database.
 
 ### Key Technical Achievements
 - **Optimistic Concurrency Control (OCC):** The Product Catalog uses a `version` column to strictly prevent overselling during flash sales.
