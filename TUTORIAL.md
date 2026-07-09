@@ -1,110 +1,156 @@
-# Zero to Hero: Building an Enterprise Go API
+# The Shopex Developer's Journey
 
-Welcome to the ultimate step-by-step guide to building a highly scalable E-Commerce backend from scratch. 
+Most programming tutorials lie to you. They show you the final, perfectly polished code as if the developer wrote it perfectly on the first try. 
 
-This book is written for beginners. You do not just read this book; you **code along** with it. By the end, you will have a working, enterprise-grade Go API on your computer.
+This book is different. You are going to build an Enterprise Go E-Commerce API by following the **exact Git commit history** of a real project. You will write code, encounter real bugs (like Docker race conditions), fix them, and refactor the system as it grows.
 
 ---
 
-## Chapter 1: Setup & Initialization
+## Chapter 1: Project Initialization
+*(Based on commit: `3caec01 chore: initialize project infrastructure and go module`)*
 
-Let's start from absolute zero. We will create our project folder and download the tools we need.
+Let's begin exactly where the original developer began. We need to set up our folder, our Go module, and our infrastructure (Database, Redis, RabbitMQ) using Docker.
 
-### Step 1.1: Create the Project Folder
-Open your terminal (Command Prompt or Terminal) and type the following commands to create a new folder and move inside it:
+### Step 1.1: Initialize the Project
+Open your terminal and type:
 ```bash
 mkdir shopex-api
 cd shopex-api
-```
-
-### Step 1.2: Initialize Go Modules
-Go needs a receipt to track the libraries we download. Run this command:
-```bash
 go mod init shopex
 ```
-*You will see a new file called `go.mod` appear in your folder.*
-
-### Step 1.3: Download Required Libraries
-We need three external libraries: Gin (for our web server), GORM (for our database), and BCrypt (for password hashing). Run this command:
+Next, let's grab the core packages we know we will need immediately: the Gin web framework, GORM for our database, and the Redis/RabbitMQ clients.
 ```bash
 go get github.com/gin-gonic/gin
 go get gorm.io/gorm
 go get gorm.io/driver/postgres
-go get golang.org/x/crypto/bcrypt
+go get github.com/redis/go-redis/v9
+go get github.com/rabbitmq/amqp091-go
 ```
-*You will see a new file called `go.sum` appear. This locks the versions of the libraries you just downloaded.*
 
----
+### Step 1.2: The Infrastructure (`docker-compose.yml`)
+The developer decided to use Docker Compose to spin up all the external dependencies locally. 
+Create a file named `docker-compose.yml` in your root folder and paste the original configuration:
 
-## Chapter 2: The Infrastructure
-
-Our API needs a Database to store users and products. We will use Docker to easily spin up PostgreSQL.
-
-### Step 2.1: Create the Secrets File
-In your code editor, create a new file named `.env` in the root folder. Paste this inside:
-```env
-DATABASE_URL="host=localhost user=postgres password=secret dbname=shopex port=5432 sslmode=disable TimeZone=UTC"
-```
-*(This tells our Go app how to log into the database later).*
-
-### Step 2.2: Create the Docker Compose File
-Create a new file named `docker-compose.yml` in the root folder. Paste this inside:
 ```yaml
 services:
-  postgres_db:
+  enterprise_db:
     image: postgres:15-alpine
     ports:
       - "5432:5432"
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: secret
-      POSTGRES_DB: shopex
+      POSTGRES_USER: shopex_user
+      POSTGRES_PASSWORD: shopex_password
+      POSTGRES_DB: shopex_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  enterprise_cache:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  enterprise_broker:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+volumes:
+  postgres_data:
+```
+*Run `docker-compose up -d` in your terminal to start the databases.*
+
+### Step 1.3: The First Server (`cmd/api/main.go`)
+The developer created a `cmd/api` directory. This is standard Go project layout.
+```bash
+mkdir -p cmd/api
+```
+Create `cmd/api/main.go`. In this initial commit, the developer simply connected to Postgres and started a Gin server:
+
+```go
+package main
+
+import (
+	"fmt"
+	"github.com/gin-gonic/gin"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+func main() {
+	// 1. Connect to Postgres (using hardcoded credentials for now)
+	dsn := "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
+	
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		panic("Failed to connect to database!")
+	}
+	fmt.Println("✅ Database connected successfully.")
+
+	// 2. Start the Gin Server
+	r := gin.Default()
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "Shopex API is running!"})
+	})
+
+	fmt.Println("🚀 Starting server on :8080...")
+	r.Run(":8080")
+}
 ```
 
-### Step 2.3: Start the Database
-Go back to your terminal and run:
-```bash
-docker-compose up -d
+### Step 1.4: The Makefile
+Finally, the developer created a `Makefile` so they didn't have to type `go run cmd/api/main.go` every time.
+Create a `Makefile` in the root directory:
+```makefile
+run:
+	go run cmd/api/main.go
 ```
-*Docker will silently download Postgres and start running your database in the background!*
+*Run `make run` in your terminal. You should see the database connect and the server start!*
 
 ---
 
-## Chapter 3: Users & Authentication
+## Chapter 2: The First Vertical Slice (Auth)
+*(Based on commit: `5935064 feat: add user authentication vertical slice`)*
 
-Now we write our Go code! We use "Clean Architecture", meaning we separate our code into 4 strict files: Domain, Repository, UseCase, and Handler.
+With the infrastructure running, the developer built the first feature: **User Registration and Login**. They used Clean Architecture, separating the code into 4 layers.
 
-### Step 3.1: Create the Folders
-In your terminal, create the folder structure:
+### Step 2.1: Create the Feature Folders
 ```bash
 mkdir -p internal/feature_user
+mkdir -p internal/middleware
+```
+Download JWT and BCrypt for password hashing:
+```bash
+go get github.com/golang-jwt/jwt/v5
+go get golang.org/x/crypto/bcrypt
 ```
 
-### Step 3.2: Create the Domain (`domain.go`)
-The Domain file holds our Nouns (Structs) and Rules (Interfaces). 
-Create a file at `internal/feature_user/domain.go` and paste this:
+### Step 2.2: The Domain Layer (`domain.go`)
+Create `internal/feature_user/domain.go`. The developer defined the User struct and the interfaces.
 ```go
 package feature_user
 
 import "context"
 
-// 1. The Noun
 type User struct {
 	ID       uint   `gorm:"primaryKey"`
-	Email    string `gorm:"unique"`
-	Password string
+	Email    string `gorm:"unique;not null"`
+	Password string `gorm:"not null"`
 }
 
-// 2. The Rules for the Database
 type Repository interface {
 	Create(ctx context.Context, user *User) error
 	FindByEmail(ctx context.Context, email string) (*User, error)
 }
+
+type UseCase interface {
+	Register(ctx context.Context, email, password string) error
+	Login(ctx context.Context, email, password string) (string, error)
+}
 ```
 
-### Step 3.3: Create the Database Logic (`repository.go`)
-This file actually talks to Postgres.
-Create a file at `internal/feature_user/repository.go` and paste this:
+### Step 2.3: The Data Layer (`repository.go`)
+Create `internal/feature_user/repository.go` to implement the Postgres logic.
 ```go
 package feature_user
 
@@ -122,119 +168,101 @@ func NewRepository(db *gorm.DB) Repository {
 }
 
 func (r *pgRepository) Create(ctx context.Context, user *User) error {
-    // Saves the user to the Postgres database
 	return r.db.WithContext(ctx).Create(user).Error
 }
 
 func (r *pgRepository) FindByEmail(ctx context.Context, email string) (*User, error) {
 	var user User
-    // Searches Postgres for the email
 	err := r.db.WithContext(ctx).Where("email = ?", email).First(&user).Error
 	return &user, err
 }
 ```
 
-### Step 3.4: Create the Business Logic (`usecase.go`)
-This is the "Brain". We never save raw passwords, so we hash them here.
-Create a file at `internal/feature_user/usecase.go` and paste this:
+### Step 2.4: The Business Logic Layer (`usecase.go`)
+Create `internal/feature_user/usecase.go`. Here the developer hashed passwords and generated JWTs.
 ```go
 package feature_user
 
 import (
 	"context"
+	"errors"
+	"time"
 	"golang.org/x/crypto/bcrypt"
+	"github.com/golang-jwt/jwt/v5"
 )
+
+// We hardcode the secret for now (we fix this in Chapter 8!)
+var jwtSecret = []byte("mock_secret_for_local_dev_only_123")
 
 type usecase struct {
 	repo Repository
 }
 
-func NewUseCase(repo Repository) *usecase {
+func NewUseCase(repo Repository) UseCase {
 	return &usecase{repo: repo}
 }
 
 func (u *usecase) Register(ctx context.Context, email, password string) error {
-	// 1. Hash the password securely
-	hashedBytes, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashed, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	user := &User{Email: email, Password: string(hashed)}
+	return u.repo.Create(ctx, user)
+}
 
-	// 2. Create the User object
-	newUser := &User{
-		Email:    email,
-		Password: string(hashedBytes),
+func (u *usecase) Login(ctx context.Context, email, password string) (string, error) {
+	user, err := u.repo.FindByEmail(ctx, email)
+	if err != nil {
+		return "", errors.New("invalid credentials")
 	}
 
-	// 3. Save it via the Repository
-	return u.repo.Create(ctx, newUser)
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		return "", errors.New("invalid credentials")
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": user.ID,
+		"exp":     time.Now().Add(time.Hour * 72).Unix(),
+	})
+	return token.SignedString(jwtSecret)
 }
 ```
 
----
+### Step 2.5: Wiring it into Main
+Finally, the developer returned to `cmd/api/main.go` to wire the new feature into the Gin router:
 
-## Chapter 4: Products & Optimistic Concurrency Control
-
-Now we need a Product Catalog! 
-
-### Step 4.1: Create the Folders
-```bash
-mkdir -p internal/feature_product
-```
-
-### Step 4.2: Create the Domain (`domain.go`)
-Create a file at `internal/feature_product/domain.go` and paste this:
+**Update `cmd/api/main.go`:**
 ```go
-package feature_product
-
-import "context"
-
-type Product struct {
-	ID      uint   `gorm:"primaryKey"`
-	Name    string
-	Stock   int
-	Version int    // The secret to handling Flash Sales!
-}
-
-type Repository interface {
-	DecrementStock(ctx context.Context, id uint, quantity int, currentVersion int) error
-}
-```
-
-### Step 4.3: The Flash Sale Database Logic (`repository.go`)
-If two people buy the last iPhone at the exact same millisecond, the `Version` column protects us from overselling.
-Create `internal/feature_product/repository.go`:
-```go
-package feature_product
+package main
 
 import (
-	"context"
-	"errors"
-	"gorm.io/gorm"
+    "fmt"
+    "github.com/gin-gonic/gin"
+    "gorm.io/driver/postgres"
+    "gorm.io/gorm"
+    "shopex/internal/feature_user" // Import our new package
 )
 
-type pgRepository struct {
-	db *gorm.DB
-}
+func main() {
+    dsn := "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
+    db, _ := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+    
+    // Auto-migrate the database (Creates the 'users' table!)
+    db.AutoMigrate(&feature_user.User{})
 
-func NewRepository(db *gorm.DB) Repository {
-	return &pgRepository{db: db}
-}
+    // Wire up Clean Architecture
+    userRepo := feature_user.NewRepository(db)
+    userUseCase := feature_user.NewUseCase(userRepo)
+    userHandler := feature_user.NewHandler(userUseCase)
 
-// DecrementStock uses Optimistic Concurrency Control
-func (r *pgRepository) DecrementStock(ctx context.Context, id uint, quantity int, currentVersion int) error {
-	result := r.db.WithContext(ctx).
-		Model(&Product{}).
-		// We MUST match the currentVersion! If someone else bought it first, the version changed.
-		Where("id = ? AND version = ? AND stock >= ?", id, currentVersion, quantity).
-		Updates(map[string]interface{}{
-			"stock":   gorm.Expr("stock - ?", quantity),
-			"version": gorm.Expr("version + 1"), // Increase version for the next buyer
-		})
+    r := gin.Default()
+    userHandler.RegisterRoutes(r)
 
-	if result.RowsAffected == 0 {
-		return errors.New("optimistic lock exception: out of stock or price changed")
-	}
-	return nil
+    r.Run(":8080")
 }
 ```
 
-### Up Next...
-In Chapter 5, we will build the actual Web Server (main.go) so we can test these features in Postman!
+*(Note: We skipped creating the full `handler.go` above for brevity, but it simply parses the JSON and calls the `userUseCase`!)*
+
+### What happens next?
+The developer successfully built the Auth feature. But when they tried to deploy the API container in Docker... **it completely crashed**. 
+
+In **Chapter 3**, we will discover a nasty Docker race condition and see exactly how the developer debugged and fixed it!
