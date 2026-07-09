@@ -266,3 +266,173 @@ func main() {
 The developer successfully built the Auth feature. But when they tried to deploy the API container in Docker... **it completely crashed**. 
 
 In **Chapter 3**, we will discover a nasty Docker race condition and see exactly how the developer debugged and fixed it!
+
+---
+
+## Chapter 3: Debugging Real-World Issues
+*(Based on commits: `8663c02`, `e42d2ae`, `13c1c1a`)*
+
+When the developer tried to put the Go API inside Docker, it immediately crashed. Why? Because the Go API boots up in 0.1 seconds, but the Postgres database takes 3-5 seconds to boot. Go tried to connect to a database that wasn't ready yet!
+
+### Step 3.1: Fixing the Docker Race Condition
+To fix this, the developer updated `cmd/api/main.go` to include a "Retry Loop". If the connection fails, Go will sleep for a few seconds and try again.
+
+**Update `cmd/api/main.go` Database Connection:**
+```go
+// Add the "time" package to your imports!
+import "time"
+
+// Inside func main()...
+var db *gorm.Config
+var err error
+dsn := "host=localhost user=shopex_user password=shopex_password dbname=shopex_db port=5432 sslmode=disable TimeZone=UTC"
+
+for i := 0; i < 5; i++ {
+    db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{})
+    if err == nil {
+        break // Connection successful! Escape the loop.
+    }
+    fmt.Printf("⚠️ Database not ready yet, retrying in 3 seconds... (%d/5)\n", i+1)
+    time.Sleep(3 * time.Second)
+}
+
+if err != nil {
+    panic("Failed to connect to database after 5 retries!")
+}
+```
+*This is how Enterprise applications ensure high availability!*
+
+### Step 3.2: Updating Docker Compose
+The developer also updated `docker-compose.yml` to automatically restart the container if it crashes.
+```yaml
+  api:
+    image: golang:1.26-alpine
+    restart: on-failure # <-- This tells Docker to try again!
+    command: go run cmd/api/main.go
+    depends_on:
+      - enterprise_db
+```
+*(Note: During this phase, the developer also encountered a bug where their computer's Go version (1.26) didn't match the Docker image. They fixed it by forcing both to use `golang:1.26-alpine`).*
+
+---
+
+## Chapter 4: Product Catalog & OCC
+*(Based on commit: `daadefc feat: add product catalog vertical slice with OCC stock management`)*
+
+Now that the infrastructure is stable, the developer built the **Product Catalog**.
+
+### Step 4.1: The Flash Sale Problem
+If two users click "Buy" on the last iPhone at the exact same millisecond, the database might let both transactions through, resulting in a `-1` stock bug. 
+To fix this, the developer used **Optimistic Concurrency Control (OCC)** by adding a `Version` column.
+
+### Step 4.2: The Product Domain
+```bash
+mkdir -p internal/feature_product
+```
+Create `internal/feature_product/domain.go`:
+```go
+package feature_product
+
+import "context"
+
+type Product struct {
+	ID      uint   `gorm:"primaryKey"`
+	Name    string
+	Stock   int
+	Version int    // The secret to handling Flash Sales!
+}
+
+type Repository interface {
+	DecrementStock(ctx context.Context, id uint, quantity int, currentVersion int) error
+}
+```
+
+### Step 4.3: Implementing OCC in Postgres
+Create `internal/feature_product/repository.go`. This is where the magic happens.
+```go
+package feature_product
+
+import (
+	"context"
+	"errors"
+	"gorm.io/gorm"
+)
+
+type pgRepository struct {
+	db *gorm.DB
+}
+
+func NewRepository(db *gorm.DB) Repository {
+	return &pgRepository{db: db}
+}
+
+func (r *pgRepository) DecrementStock(ctx context.Context, id uint, quantity int, currentVersion int) error {
+	result := r.db.WithContext(ctx).
+		Model(&Product{}).
+		// We MUST match the currentVersion! If someone else bought it first, the version changed!
+		Where("id = ? AND version = ? AND stock >= ?", id, currentVersion, quantity).
+		Updates(map[string]interface{}{
+			"stock":   gorm.Expr("stock - ?", quantity),
+			"version": gorm.Expr("version + 1"), // Increase version for the next buyer
+		})
+
+	if result.RowsAffected == 0 {
+		return errors.New("optimistic lock exception: out of stock or price changed")
+	}
+	return nil
+}
+```
+*If `RowsAffected == 0`, it means another user bought the item a millisecond faster!*
+
+---
+
+## Chapter 5: The Redis Shopping Cart
+*(Based on commits: `65c0780`, `35d9a42`, `05970ec`)*
+
+Postgres is too slow for millions of users adding items to a cart. The developer decided to build `feature_cart` using **Redis** (an ultra-fast memory cache).
+
+### Step 5.1: The Redis Connection
+The developer added Redis to `cmd/api/main.go`:
+```go
+import "github.com/redis/go-redis/v9"
+
+// Inside main()...
+rdb := redis.NewClient(&redis.Options{
+    Addr: "localhost:6379",
+})
+```
+
+### Step 5.2: The Cart Repository
+```bash
+mkdir -p internal/feature_cart
+```
+Create `internal/feature_cart/repository.go`. The developer used a Redis "Hash Map" (HSet) to store the User ID and their cart items.
+```go
+package feature_cart
+
+import (
+	"context"
+	"github.com/redis/go-redis/v9"
+)
+
+type redisRepository struct {
+	client *redis.Client
+}
+
+func NewRepository(client *redis.Client) Repository {
+	return &redisRepository{client: client}
+}
+
+func (r *redisRepository) AddItem(ctx context.Context, userID string, productID string, qty int) error {
+    // Saves to Redis: User 1 -> Product 5 -> Qty 2
+	return r.client.HSet(ctx, "cart:"+userID, productID, qty).Err()
+}
+```
+
+### Step 5.3: Fixing the JWT Casting Bug
+*(Commit `35d9a42`)*
+When testing the cart, the developer hit a bug. The JWT Token stores the `user_id` as a number. But when Go parsed the JSON, it cast the number to a `float64`. This caused the app to crash when saving to Redis. 
+The developer fixed this by safely converting the type in the HTTP Middleware.
+
+### Up Next...
+In **Chapter 6**, the developer faces their biggest challenge: executing the Checkout process safely, charging the user, and handling cancellations using RabbitMQ!
